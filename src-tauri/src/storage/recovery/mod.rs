@@ -1,5 +1,8 @@
 //! Streaming signature-based deleted-file carving and safe extraction engine.
 
+pub mod repair;
+pub mod wizard;
+
 use std::fs::{File, create_dir_all};
 use std::io::Write;
 use std::path::Path;
@@ -35,12 +38,26 @@ const JPEG_FOOTER: &[u8] = &[0xFF, 0xD9];
 const PNG_HEADER: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_FOOTER: &[u8] = &[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
 
+const GIF87_HEADER: &[u8] = b"GIF87a";
+const GIF89_HEADER: &[u8] = b"GIF89a";
+const GIF_TRAILER: &[u8] = &[0x3B];
+
+const BMP_HEADER: &[u8] = b"BM";
+const TIFF_LE_HEADER: &[u8] = &[0x49, 0x49, 0x2A, 0x00];
+const TIFF_BE_HEADER: &[u8] = &[0x4D, 0x4D, 0x00, 0x2A];
+
+const MKV_HEADER: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
+const MP3_ID3_HEADER: &[u8] = b"ID3";
+const FLAC_HEADER: &[u8] = b"fLaC";
+
 const PDF_HEADER: &[u8] = b"%PDF-";
 const PDF_FOOTER: &[u8] = b"%%EOF";
 
 const ZIP_HEADER: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
 const ZIP_EOCD: &[u8] = &[0x50, 0x4B, 0x05, 0x06];
 const ZIP_EOCD_MIN_BYTES: usize = 22;
+const SEVEN_Z_HEADER: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+const RAR_HEADER: &[u8] = &[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const SQLITE_HEADER_PROBE_BYTES: usize = 32;
@@ -56,6 +73,7 @@ const KNOWN_MP4_BOXES: &[[u8; 4]] = &[
 pub struct RecoverableFile {
     pub id: String,
     pub file_type: String,
+    pub category: String,
     pub extension: String,
     pub offset_bytes: u64,
     pub size_bytes: u64,
@@ -109,9 +127,24 @@ pub struct RecoveryExtractReport {
 enum CarveKind {
     Jpeg,
     Png,
-    Pdf,
-    Zip,
+    Gif,
+    Webp,
+    Bmp,
+    Tiff,
     Mp4,
+    Mov,
+    Avi,
+    Mkv,
+    Mp3,
+    Wav,
+    Flac,
+    Pdf,
+    Docx,
+    Xlsx,
+    Pptx,
+    Zip,
+    SevenZ,
+    Rar,
     Sqlite,
 }
 
@@ -120,10 +153,36 @@ impl CarveKind {
         match self {
             Self::Jpeg => "jpeg",
             Self::Png => "png",
-            Self::Pdf => "pdf",
-            Self::Zip => "zip",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
             Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Avi => "avi",
+            Self::Mkv => "mkv",
+            Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Rar => "rar",
             Self::Sqlite => "sqlite",
+        }
+    }
+
+    fn category(self) -> &'static str {
+        match self {
+            Self::Jpeg | Self::Png | Self::Gif | Self::Webp | Self::Bmp | Self::Tiff => "photo",
+            Self::Mp4 | Self::Mov | Self::Avi | Self::Mkv => "video",
+            Self::Mp3 | Self::Wav | Self::Flac => "audio",
+            Self::Pdf | Self::Docx | Self::Xlsx | Self::Pptx => "document",
+            Self::Zip | Self::SevenZ | Self::Rar => "archive",
+            Self::Sqlite => "database",
         }
     }
 
@@ -131,9 +190,24 @@ impl CarveKind {
         match self {
             Self::Jpeg => "jpg",
             Self::Png => "png",
-            Self::Pdf => "pdf",
-            Self::Zip => "zip",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
             Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Avi => "avi",
+            Self::Mkv => "mkv",
+            Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Rar => "rar",
             Self::Sqlite => "sqlite",
         }
     }
@@ -142,9 +216,17 @@ impl CarveKind {
         match self {
             Self::Jpeg => JPEG_HEADER.len(),
             Self::Png => PNG_HEADER.len(),
+            Self::Gif => 13,
+            Self::Webp | Self::Avi | Self::Wav | Self::Mp4 | Self::Mov => 12,
+            Self::Bmp => 6,
+            Self::Tiff => 4,
+            Self::Mkv => MKV_HEADER.len(),
+            Self::Mp3 => MP3_ID3_HEADER.len(),
+            Self::Flac => FLAC_HEADER.len(),
             Self::Pdf => PDF_HEADER.len(),
-            Self::Zip => ZIP_HEADER.len(),
-            Self::Mp4 => 12,
+            Self::Docx | Self::Xlsx | Self::Pptx | Self::Zip => ZIP_HEADER.len(),
+            Self::SevenZ => 32,
+            Self::Rar => RAR_HEADER.len(),
             Self::Sqlite => SQLITE_HEADER.len(),
         }
     }
@@ -154,9 +236,24 @@ impl CarveKind {
 struct EnabledTypes {
     jpeg: bool,
     png: bool,
-    pdf: bool,
-    zip: bool,
+    gif: bool,
+    webp: bool,
+    bmp: bool,
+    tiff: bool,
     mp4: bool,
+    mov: bool,
+    avi: bool,
+    mkv: bool,
+    mp3: bool,
+    wav: bool,
+    flac: bool,
+    pdf: bool,
+    docx: bool,
+    xlsx: bool,
+    pptx: bool,
+    zip: bool,
+    seven_z: bool,
+    rar: bool,
     sqlite: bool,
 }
 
@@ -166,9 +263,24 @@ impl EnabledTypes {
             return Self {
                 jpeg: true,
                 png: true,
-                pdf: true,
-                zip: true,
+                gif: true,
+                webp: true,
+                bmp: true,
+                tiff: true,
                 mp4: true,
+                mov: true,
+                avi: true,
+                mkv: true,
+                mp3: true,
+                wav: true,
+                flac: true,
+                pdf: true,
+                docx: true,
+                xlsx: true,
+                pptx: true,
+                zip: true,
+                seven_z: true,
+                rar: true,
                 sqlite: true,
             };
         }
@@ -178,18 +290,112 @@ impl EnabledTypes {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "jpeg" | "jpg" => enabled.jpeg = true,
                 "png" => enabled.png = true,
-                "pdf" => enabled.pdf = true,
-                "zip" => enabled.zip = true,
+                "gif" => enabled.gif = true,
+                "webp" => enabled.webp = true,
+                "bmp" => enabled.bmp = true,
+                "tiff" | "tif" => enabled.tiff = true,
                 "mp4" => enabled.mp4 = true,
+                "mov" => enabled.mov = true,
+                "avi" => enabled.avi = true,
+                "mkv" => enabled.mkv = true,
+                "mp3" => enabled.mp3 = true,
+                "wav" => enabled.wav = true,
+                "flac" => enabled.flac = true,
+                "pdf" => enabled.pdf = true,
+                "docx" => enabled.docx = true,
+                "xlsx" => enabled.xlsx = true,
+                "pptx" => enabled.pptx = true,
+                "zip" => enabled.zip = true,
+                "7z" => enabled.seven_z = true,
+                "rar" => enabled.rar = true,
                 "sqlite" | "sqlite3" => enabled.sqlite = true,
+                "photo" | "photos" => {
+                    enabled.jpeg = true;
+                    enabled.png = true;
+                    enabled.gif = true;
+                    enabled.webp = true;
+                    enabled.bmp = true;
+                    enabled.tiff = true;
+                }
+                "video" | "videos" => {
+                    enabled.mp4 = true;
+                    enabled.mov = true;
+                    enabled.avi = true;
+                    enabled.mkv = true;
+                }
+                "audio" => {
+                    enabled.mp3 = true;
+                    enabled.wav = true;
+                    enabled.flac = true;
+                }
+                "document" | "documents" => {
+                    enabled.pdf = true;
+                    enabled.docx = true;
+                    enabled.xlsx = true;
+                    enabled.pptx = true;
+                }
+                "archive" | "archives" => {
+                    enabled.zip = true;
+                    enabled.seven_z = true;
+                    enabled.rar = true;
+                }
+                "database" | "databases" => {
+                    enabled.sqlite = true;
+                }
                 _ => {}
             }
         }
         enabled
     }
 
+    fn is_enabled(self, kind: CarveKind) -> bool {
+        match kind {
+            CarveKind::Jpeg => self.jpeg,
+            CarveKind::Png => self.png,
+            CarveKind::Gif => self.gif,
+            CarveKind::Webp => self.webp,
+            CarveKind::Bmp => self.bmp,
+            CarveKind::Tiff => self.tiff,
+            CarveKind::Mp4 => self.mp4,
+            CarveKind::Mov => self.mov,
+            CarveKind::Avi => self.avi,
+            CarveKind::Mkv => self.mkv,
+            CarveKind::Mp3 => self.mp3,
+            CarveKind::Wav => self.wav,
+            CarveKind::Flac => self.flac,
+            CarveKind::Pdf => self.pdf,
+            CarveKind::Docx => self.docx,
+            CarveKind::Xlsx => self.xlsx,
+            CarveKind::Pptx => self.pptx,
+            CarveKind::Zip => self.zip,
+            CarveKind::SevenZ => self.seven_z,
+            CarveKind::Rar => self.rar,
+            CarveKind::Sqlite => self.sqlite,
+        }
+    }
+
     fn any(self) -> bool {
-        self.jpeg || self.png || self.pdf || self.zip || self.mp4 || self.sqlite
+        self.jpeg
+            || self.png
+            || self.gif
+            || self.webp
+            || self.bmp
+            || self.tiff
+            || self.mp4
+            || self.mov
+            || self.avi
+            || self.mkv
+            || self.mp3
+            || self.wav
+            || self.flac
+            || self.pdf
+            || self.docx
+            || self.xlsx
+            || self.pptx
+            || self.zip
+            || self.seven_z
+            || self.rar
+            || self.sqlite
     }
 }
 
@@ -198,11 +404,15 @@ enum OpenKindState {
     Footer {
         searched_until: u64,
     },
-    Mp4 {
+    IsoBmff {
         next_box_offset: u64,
         saw_media_box: bool,
     },
+    Riff,
+    Bmp,
+    SevenZ,
     Sqlite,
+    Fallback,
 }
 
 #[derive(Debug, Clone)]
@@ -212,7 +422,7 @@ struct OpenCarve {
     state: OpenKindState,
 }
 
-fn validate_block_geometry<D: BlockDevice>(
+pub(crate) fn validate_block_geometry<D: BlockDevice>(
     device: &StorageDevice,
     block_dev: &D,
 ) -> Result<(u64, u64), String> {
@@ -234,14 +444,14 @@ fn validate_block_geometry<D: BlockDevice>(
     Ok((sector_size, addressable_bytes))
 }
 
-fn select_chunk_bytes(total_bytes: u64, sector_size: u64) -> usize {
+pub(crate) fn select_chunk_bytes(total_bytes: u64, sector_size: u64) -> usize {
     let sec_usize = sector_size as usize;
     let aligned_target = (SCAN_CHUNK_BYTES / sec_usize).max(1) * sec_usize;
     let capped = (aligned_target as u64).min(total_bytes) as usize;
     (capped / sec_usize).max(1) * sec_usize
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -257,6 +467,7 @@ fn build_carved_file(
     RecoverableFile {
         id: String::new(),
         file_type: kind.file_type().to_string(),
+        category: kind.category().to_string(),
         extension: kind.extension().to_string(),
         offset_bytes,
         size_bytes,
@@ -334,6 +545,18 @@ fn try_advance_open_carve(
                     }
                     *searched_until = limit_abs.saturating_sub(PNG_FOOTER.len() as u64 - 1);
                 }
+                CarveKind::Gif => {
+                    if let Some(pos) = find_subslice(slice, GIF_TRAILER) {
+                        let end_abs = window_base + (start_idx + pos + GIF_TRAILER.len()) as u64;
+                        return Some(build_carved_file(
+                            CarveKind::Gif,
+                            open.start_offset,
+                            end_abs - open.start_offset,
+                            "high",
+                        ));
+                    }
+                    *searched_until = limit_abs;
+                }
                 CarveKind::Pdf => {
                     if let Some(pos) = find_subslice(slice, PDF_FOOTER) {
                         let end_abs = window_base + (start_idx + pos + PDF_FOOTER.len()) as u64;
@@ -346,7 +569,7 @@ fn try_advance_open_carve(
                     }
                     *searched_until = limit_abs.saturating_sub(PDF_FOOTER.len() as u64 - 1);
                 }
-                CarveKind::Zip => {
+                CarveKind::Zip | CarveKind::Docx | CarveKind::Xlsx | CarveKind::Pptx => {
                     let mut scan_offset = 0usize;
                     while let Some(rel) = find_subslice(&slice[scan_offset..], ZIP_EOCD) {
                         let eocd_idx = start_idx + scan_offset + rel;
@@ -359,7 +582,7 @@ fn try_advance_open_carve(
                                 .min(total_bytes);
                             if end_abs <= max_end {
                                 return Some(build_carved_file(
-                                    CarveKind::Zip,
+                                    open.kind,
                                     open.start_offset,
                                     end_abs - open.start_offset,
                                     "high",
@@ -374,7 +597,7 @@ fn try_advance_open_carve(
                     }
                     *searched_until = limit_abs.saturating_sub((ZIP_EOCD_MIN_BYTES - 1) as u64);
                 }
-                CarveKind::Mp4 | CarveKind::Sqlite => {}
+                _ => {}
             }
 
             if window_end >= max_end {
@@ -387,7 +610,7 @@ fn try_advance_open_carve(
             }
             None
         }
-        OpenKindState::Mp4 {
+        OpenKindState::IsoBmff {
             next_box_offset,
             saw_media_box,
         } => {
@@ -399,12 +622,7 @@ fn try_advance_open_carve(
                         capped_fallback_size(open.start_offset, total_bytes)
                     };
                     let conf = if *saw_media_box { "high" } else { "medium" };
-                    return Some(build_carved_file(
-                        CarveKind::Mp4,
-                        open.start_offset,
-                        size,
-                        conf,
-                    ));
+                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
                 }
 
                 if *next_box_offset + 8 > window_end {
@@ -432,12 +650,7 @@ fn try_advance_open_carve(
                         capped_fallback_size(open.start_offset, total_bytes)
                     };
                     let conf = if *saw_media_box { "high" } else { "medium" };
-                    return Some(build_carved_file(
-                        CarveKind::Mp4,
-                        open.start_offset,
-                        size,
-                        conf,
-                    ));
+                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
                 }
 
                 let box_size = if raw_size == 1 {
@@ -458,12 +671,7 @@ fn try_advance_open_carve(
                     // Size 0 in ISO BMFF means the box extends to end of stream.
                     let conf = if *saw_media_box { "high" } else { "medium" };
                     let size = capped_fallback_size(open.start_offset, total_bytes);
-                    return Some(build_carved_file(
-                        CarveKind::Mp4,
-                        open.start_offset,
-                        size,
-                        conf,
-                    ));
+                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
                 } else {
                     u64::from(raw_size)
                 };
@@ -476,12 +684,7 @@ fn try_advance_open_carve(
                         capped_fallback_size(open.start_offset, total_bytes)
                     };
                     let conf = if *saw_media_box { "high" } else { "medium" };
-                    return Some(build_carved_file(
-                        CarveKind::Mp4,
-                        open.start_offset,
-                        size,
-                        conf,
-                    ));
+                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
                 }
 
                 if matches!(&fourcc, b"moov" | b"mdat" | b"moof") {
@@ -489,6 +692,137 @@ fn try_advance_open_carve(
                 }
                 *next_box_offset = next_box_offset.saturating_add(box_size);
             }
+        }
+        OpenKindState::Riff => {
+            if open.start_offset + 12 > window_end {
+                return if window_end >= total_bytes {
+                    Some(build_carved_file(
+                        open.kind,
+                        open.start_offset,
+                        capped_fallback_size(open.start_offset, total_bytes),
+                        "medium",
+                    ))
+                } else {
+                    None
+                };
+            }
+            let idx = (open.start_offset - window_base) as usize;
+            let riff_size = u32::from_le_bytes([
+                window[idx + 4],
+                window[idx + 5],
+                window[idx + 6],
+                window[idx + 7],
+            ]);
+            let total_riff = 8u64.saturating_add(u64::from(riff_size));
+            let remaining = total_bytes.saturating_sub(open.start_offset);
+            if riff_size >= 4 && total_riff <= remaining && total_riff <= MAX_CARVE_CAP_BYTES {
+                Some(build_carved_file(
+                    open.kind,
+                    open.start_offset,
+                    total_riff,
+                    "high",
+                ))
+            } else {
+                Some(build_carved_file(
+                    open.kind,
+                    open.start_offset,
+                    capped_fallback_size(open.start_offset, total_bytes),
+                    "medium",
+                ))
+            }
+        }
+        OpenKindState::Bmp => {
+            if open.start_offset + 6 > window_end {
+                return if window_end >= total_bytes {
+                    Some(build_carved_file(
+                        CarveKind::Bmp,
+                        open.start_offset,
+                        capped_fallback_size(open.start_offset, total_bytes),
+                        "medium",
+                    ))
+                } else {
+                    None
+                };
+            }
+            let idx = (open.start_offset - window_base) as usize;
+            let file_size = u64::from(u32::from_le_bytes([
+                window[idx + 2],
+                window[idx + 3],
+                window[idx + 4],
+                window[idx + 5],
+            ]));
+            let remaining = total_bytes.saturating_sub(open.start_offset);
+            if file_size >= 14 && file_size <= remaining && file_size <= MAX_CARVE_CAP_BYTES {
+                Some(build_carved_file(
+                    CarveKind::Bmp,
+                    open.start_offset,
+                    file_size,
+                    "high",
+                ))
+            } else {
+                Some(build_carved_file(
+                    CarveKind::Bmp,
+                    open.start_offset,
+                    capped_fallback_size(open.start_offset, total_bytes),
+                    "medium",
+                ))
+            }
+        }
+        OpenKindState::SevenZ => {
+            if open.start_offset + 32 > window_end {
+                return if window_end >= total_bytes {
+                    Some(build_carved_file(
+                        CarveKind::SevenZ,
+                        open.start_offset,
+                        capped_fallback_size(open.start_offset, total_bytes),
+                        "medium",
+                    ))
+                } else {
+                    None
+                };
+            }
+            let idx = (open.start_offset - window_base) as usize;
+            let next_offset = u64::from_le_bytes([
+                window[idx + 12],
+                window[idx + 13],
+                window[idx + 14],
+                window[idx + 15],
+                window[idx + 16],
+                window[idx + 17],
+                window[idx + 18],
+                window[idx + 19],
+            ]);
+            let next_size = u64::from_le_bytes([
+                window[idx + 20],
+                window[idx + 21],
+                window[idx + 22],
+                window[idx + 23],
+                window[idx + 24],
+                window[idx + 25],
+                window[idx + 26],
+                window[idx + 27],
+            ]);
+            let remaining = total_bytes.saturating_sub(open.start_offset);
+            if let Some(total_7z) = 32u64
+                .checked_add(next_offset)
+                .and_then(|v| v.checked_add(next_size))
+                && next_size > 0
+                && total_7z <= remaining
+                && total_7z <= MAX_CARVE_CAP_BYTES
+            {
+                return Some(build_carved_file(
+                    CarveKind::SevenZ,
+                    open.start_offset,
+                    total_7z,
+                    "high",
+                ));
+            }
+            Some(build_carved_file(
+                CarveKind::SevenZ,
+                open.start_offset,
+                capped_fallback_size(open.start_offset, total_bytes),
+                "medium",
+            ))
         }
         OpenKindState::Sqlite => {
             let probe_end = open.start_offset + SQLITE_HEADER_PROBE_BYTES as u64;
@@ -541,60 +875,155 @@ fn try_advance_open_carve(
                 "medium",
             ))
         }
+        OpenKindState::Fallback => Some(build_carved_file(
+            open.kind,
+            open.start_offset,
+            capped_fallback_size(open.start_offset, total_bytes),
+            "medium",
+        )),
     }
 }
 
 fn detect_sector_signature(sector: &[u8], enabled: EnabledTypes) -> Option<OpenCarve> {
-    if enabled.jpeg && sector.starts_with(JPEG_HEADER) {
-        return Some(OpenCarve {
+    let candidate = if sector.starts_with(JPEG_HEADER) {
+        Some(OpenCarve {
             kind: CarveKind::Jpeg,
             start_offset: 0,
             state: OpenKindState::Footer { searched_until: 0 },
-        });
-    }
-    if enabled.png && sector.starts_with(PNG_HEADER) {
-        return Some(OpenCarve {
+        })
+    } else if sector.starts_with(PNG_HEADER) {
+        Some(OpenCarve {
             kind: CarveKind::Png,
             start_offset: 0,
             state: OpenKindState::Footer { searched_until: 0 },
-        });
-    }
-    if enabled.pdf && sector.starts_with(PDF_HEADER) {
-        return Some(OpenCarve {
+        })
+    } else if sector.len() >= 14
+        && (sector.starts_with(GIF87_HEADER) || sector.starts_with(GIF89_HEADER))
+    {
+        Some(OpenCarve {
+            kind: CarveKind::Gif,
+            start_offset: 0,
+            state: OpenKindState::Footer { searched_until: 0 },
+        })
+    } else if sector.len() >= 12 && &sector[0..4] == b"RIFF" {
+        match &sector[8..12] {
+            b"WEBP" => Some(OpenCarve {
+                kind: CarveKind::Webp,
+                start_offset: 0,
+                state: OpenKindState::Riff,
+            }),
+            b"AVI " => Some(OpenCarve {
+                kind: CarveKind::Avi,
+                start_offset: 0,
+                state: OpenKindState::Riff,
+            }),
+            b"WAVE" => Some(OpenCarve {
+                kind: CarveKind::Wav,
+                start_offset: 0,
+                state: OpenKindState::Riff,
+            }),
+            _ => None,
+        }
+    } else if sector.len() >= 14 && sector.starts_with(BMP_HEADER) {
+        let bmp_size = u32::from_le_bytes([sector[2], sector[3], sector[4], sector[5]]);
+        if (14..=256 * 1024 * 1024).contains(&bmp_size) {
+            Some(OpenCarve {
+                kind: CarveKind::Bmp,
+                start_offset: 0,
+                state: OpenKindState::Bmp,
+            })
+        } else {
+            None
+        }
+    } else if sector.starts_with(TIFF_LE_HEADER) || sector.starts_with(TIFF_BE_HEADER) {
+        Some(OpenCarve {
+            kind: CarveKind::Tiff,
+            start_offset: 0,
+            state: OpenKindState::Fallback,
+        })
+    } else if sector.starts_with(PDF_HEADER) {
+        Some(OpenCarve {
             kind: CarveKind::Pdf,
             start_offset: 0,
             state: OpenKindState::Footer { searched_until: 0 },
-        });
-    }
-    if enabled.zip && sector.starts_with(ZIP_HEADER) {
-        return Some(OpenCarve {
-            kind: CarveKind::Zip,
+        })
+    } else if sector.starts_with(ZIP_HEADER) {
+        let probe = &sector[..sector.len().min(512)];
+        let kind = if find_subslice(probe, b"word/").is_some() {
+            CarveKind::Docx
+        } else if find_subslice(probe, b"xl/").is_some() {
+            CarveKind::Xlsx
+        } else if find_subslice(probe, b"ppt/").is_some() {
+            CarveKind::Pptx
+        } else {
+            CarveKind::Zip
+        };
+        Some(OpenCarve {
+            kind,
             start_offset: 0,
             state: OpenKindState::Footer { searched_until: 0 },
-        });
-    }
-    if enabled.mp4 && sector.len() >= 12 && &sector[4..8] == b"ftyp" {
+        })
+    } else if sector.starts_with(SEVEN_Z_HEADER) {
+        Some(OpenCarve {
+            kind: CarveKind::SevenZ,
+            start_offset: 0,
+            state: OpenKindState::SevenZ,
+        })
+    } else if sector.starts_with(RAR_HEADER) {
+        Some(OpenCarve {
+            kind: CarveKind::Rar,
+            start_offset: 0,
+            state: OpenKindState::Fallback,
+        })
+    } else if sector.len() >= 12 && &sector[4..8] == b"ftyp" {
         let box_size = u32::from_be_bytes([sector[0], sector[1], sector[2], sector[3]]);
         let brand_ok = sector[8..12].iter().all(|&b| (0x20..=0x7E).contains(&b));
         if (12..=4096).contains(&box_size) && brand_ok {
-            return Some(OpenCarve {
-                kind: CarveKind::Mp4,
+            let kind = if &sector[8..12] == b"qt  " {
+                CarveKind::Mov
+            } else {
+                CarveKind::Mp4
+            };
+            Some(OpenCarve {
+                kind,
                 start_offset: 0,
-                state: OpenKindState::Mp4 {
+                state: OpenKindState::IsoBmff {
                     next_box_offset: u64::from(box_size),
                     saw_media_box: false,
                 },
-            });
+            })
+        } else {
+            None
         }
-    }
-    if enabled.sqlite && sector.starts_with(SQLITE_HEADER) {
-        return Some(OpenCarve {
+    } else if sector.starts_with(MKV_HEADER) {
+        Some(OpenCarve {
+            kind: CarveKind::Mkv,
+            start_offset: 0,
+            state: OpenKindState::Fallback,
+        })
+    } else if sector.starts_with(MP3_ID3_HEADER) {
+        Some(OpenCarve {
+            kind: CarveKind::Mp3,
+            start_offset: 0,
+            state: OpenKindState::Fallback,
+        })
+    } else if sector.starts_with(FLAC_HEADER) {
+        Some(OpenCarve {
+            kind: CarveKind::Flac,
+            start_offset: 0,
+            state: OpenKindState::Fallback,
+        })
+    } else if sector.starts_with(SQLITE_HEADER) {
+        Some(OpenCarve {
             kind: CarveKind::Sqlite,
             start_offset: 0,
             state: OpenKindState::Sqlite,
-        });
-    }
-    None
+        })
+    } else {
+        None
+    };
+
+    candidate.filter(|c| enabled.is_enabled(c.kind))
 }
 
 /// Scans `block_dev` in streaming aligned 1 MiB chunks at sector boundaries for deleted-file signatures.
@@ -729,12 +1158,16 @@ pub fn scan_block_device<D: BlockDevice, F: FnMut(RecoveryProgressEvent)>(
                     OpenKindState::Footer { searched_until } => {
                         *searched_until = abs_pos + candidate.kind.header_len() as u64;
                     }
-                    OpenKindState::Mp4 {
+                    OpenKindState::IsoBmff {
                         next_box_offset, ..
                     } => {
                         *next_box_offset += abs_pos;
                     }
-                    OpenKindState::Sqlite => {}
+                    OpenKindState::Riff
+                    | OpenKindState::Bmp
+                    | OpenKindState::SevenZ
+                    | OpenKindState::Sqlite
+                    | OpenKindState::Fallback => {}
                 }
 
                 // If an earlier open carve of the same type hasn't closed, finalize it as medium.
@@ -1178,6 +1611,7 @@ mod tests {
         let item = RecoverableFile {
             id: "rec-0001".into(),
             file_type: "jpeg".into(),
+            category: "photo".into(),
             extension: "jpg".into(),
             offset_bytes: 512,
             size_bytes: 256,
@@ -1213,6 +1647,7 @@ mod tests {
         let file = RecoverableFile {
             id: "rec-0001".into(),
             file_type: "jpeg".into(),
+            category: "photo".into(),
             extension: "jpg".into(),
             offset_bytes: 4096,
             size_bytes: 1024,
@@ -1221,6 +1656,7 @@ mod tests {
         let file_json = serde_json::to_value(&file).unwrap();
         let file_obj = file_json.as_object().unwrap();
         assert!(file_obj.contains_key("fileType"));
+        assert!(file_obj.contains_key("category"));
         assert!(file_obj.contains_key("offsetBytes"));
         assert!(file_obj.contains_key("sizeBytes"));
 
@@ -1265,5 +1701,146 @@ mod tests {
         assert!(extract_obj.contains_key("recoveredCount"));
         assert!(extract_obj.contains_key("totalBytesRecovered"));
         assert!(extract_obj.contains_key("savedPaths"));
+    }
+
+    #[test]
+    fn carves_expanded_formats_and_filters_by_category() {
+        let size = 256 * 1024u64;
+        let device = test_device(size, vec![]);
+        let mut sim = SimBlockDevice::new(size, 512, FaultMode::Healthy);
+
+        // GIF89a with 7-byte LSD (non-0x3B dims) + data + 0x3B trailer
+        let mut gif = b"GIF89a\x10\x00\x10\x00\x00\x00\x00".to_vec();
+        gif.extend_from_slice(&[0x22; 120]);
+        gif.push(0x3B);
+
+        // WEBP (RIFF + size + WEBP)
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&200u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&[0x33; 196]);
+
+        // WAV (RIFF + size + WAVE)
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&300u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(&[0x44; 296]);
+
+        // 7z (32-byte header + next_offset=100 + next_size=40)
+        let mut seven_z = vec![0u8; 32 + 100 + 40];
+        seven_z[..6].copy_from_slice(SEVEN_Z_HEADER);
+        seven_z[12..20].copy_from_slice(&100u64.to_le_bytes());
+        seven_z[20..28].copy_from_slice(&40u64.to_le_bytes());
+
+        // DOCX (ZIP local header with "word/" inside first 512 bytes + EOCD)
+        let mut docx = ZIP_HEADER.to_vec();
+        docx.extend_from_slice(&[0u8; 26]);
+        docx.extend_from_slice(b"word/document.xml");
+        docx.extend_from_slice(&[0x55; 200]);
+        docx.extend_from_slice(ZIP_EOCD);
+        docx.extend_from_slice(&[0u8; 18]);
+
+        // MOV (ftypqt  )
+        let mut mov = Vec::new();
+        mov.extend_from_slice(&20u32.to_be_bytes());
+        mov.extend_from_slice(b"ftypqt  ");
+        mov.extend_from_slice(&0u32.to_be_bytes());
+        mov.extend_from_slice(b"qt  ");
+        mov.extend_from_slice(&24u32.to_be_bytes());
+        mov.extend_from_slice(b"moov");
+        mov.extend_from_slice(&[0x66; 16]);
+
+        write_bytes_at_sector(&mut sim, 4096, &gif);
+        write_bytes_at_sector(&mut sim, 8192, &webp);
+        write_bytes_at_sector(&mut sim, 12288, &wav);
+        write_bytes_at_sector(&mut sim, 16384, &seven_z);
+        write_bytes_at_sector(&mut sim, 20480, &docx);
+        write_bytes_at_sector(&mut sim, 24576, &mov);
+        sim.sync_all().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let all = scan_block_device(&device, &mut sim, &[], 50, &cancel, |_| {}).unwrap();
+        assert_eq!(all.files.len(), 6);
+
+        assert_eq!(all.files[0].file_type, "gif");
+        assert_eq!(all.files[0].category, "photo");
+        assert_eq!(all.files[0].size_bytes, gif.len() as u64);
+        assert_eq!(all.files[0].confidence, "high");
+
+        assert_eq!(all.files[1].file_type, "webp");
+        assert_eq!(all.files[1].category, "photo");
+        assert_eq!(all.files[1].size_bytes, webp.len() as u64);
+        assert_eq!(all.files[1].confidence, "high");
+
+        assert_eq!(all.files[2].file_type, "wav");
+        assert_eq!(all.files[2].category, "audio");
+        assert_eq!(all.files[2].size_bytes, wav.len() as u64);
+        assert_eq!(all.files[2].confidence, "high");
+
+        assert_eq!(all.files[3].file_type, "7z");
+        assert_eq!(all.files[3].category, "archive");
+        assert_eq!(all.files[3].size_bytes, seven_z.len() as u64);
+        assert_eq!(all.files[3].confidence, "high");
+
+        assert_eq!(all.files[4].file_type, "docx");
+        assert_eq!(all.files[4].category, "document");
+        assert_eq!(all.files[4].size_bytes, docx.len() as u64);
+        assert_eq!(all.files[4].confidence, "high");
+
+        assert_eq!(all.files[5].file_type, "mov");
+        assert_eq!(all.files[5].category, "video");
+        assert_eq!(all.files[5].size_bytes, mov.len() as u64);
+        assert_eq!(all.files[5].confidence, "high");
+
+        // Category filtering checks
+        let photos = scan_block_device(
+            &device,
+            &mut sim,
+            &["photo".to_string()],
+            50,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(photos.files.len(), 2);
+        assert!(photos.files.iter().all(|f| f.category == "photo"));
+
+        let docs = scan_block_device(
+            &device,
+            &mut sim,
+            &["document".to_string()],
+            50,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(docs.files.len(), 1);
+        assert_eq!(docs.files[0].file_type, "docx");
+
+        let archives = scan_block_device(
+            &device,
+            &mut sim,
+            &["archive".to_string()],
+            50,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(archives.files.len(), 1);
+        assert_eq!(archives.files[0].file_type, "7z");
+
+        let audio = scan_block_device(
+            &device,
+            &mut sim,
+            &["audio".to_string()],
+            50,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(audio.files.len(), 1);
+        assert_eq!(audio.files[0].file_type, "wav");
     }
 }

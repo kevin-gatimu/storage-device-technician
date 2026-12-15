@@ -1952,6 +1952,329 @@
   color: #79c0ff;
 }
 
+.recovery-wizard-steps {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.recovery-wizard-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #21262d;
+  background: #0d1117;
+}
+
+.recovery-wizard-step.active {
+  border-color: #388bfd;
+  background: #1f6feb1a;
+}
+
+.recovery-wizard-step.done {
+  border-color: #2ea04366;
+  background: #23863614;
+}
+
+.recovery-wizard-step strong {
+  display: block;
+  font-size: 13px;
+  color: #f0f6fc;
+  margin-bottom: 2px;
+}
+
+.recovery-wizard-step .muted {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.recovery-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: #21262d;
+  border: 1px solid #30363d;
+  color: #c9d1d9;
+}
+
+.recovery-wizard-step.active .recovery-step-num {
+  background: #1f6feb;
+  border-color: #58a6ff;
+  color: #ffffff;
+}
+
+.recovery-wizard-step.done .recovery-step-num {
+  background: #238636;
+  border-color: #3fb950;
+  color: #ffffff;
+}
+
+.recovery-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recovery-pill-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recovery-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid #30363d;
+  background: #0d1117;
+  color: #c9d1d9;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.recovery-filter-pill:hover {
+  border-color: #388bfd80;
+  color: #f0f6fc;
+}
+
+.recovery-filter-pill:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 2px;
+}
+
+.recovery-filter-pill.active {
+  background: #1f6feb26;
+  border-color: #388bfd;
+  color: #f0f6fc;
+  font-weight: 600;
+}
+
+.recovery-pill-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #161b22;
+  border: 1px solid #21262d;
+  color: #8b949e;
+  font-variant-numeric: tabular-nums;
+}
+
+.recovery-filter-pill.active .recovery-pill-count {
+  background: #1f6feb33;
+  border-color: #388bfd66;
+  color: #79c0ff;
+}
+
+.recovery-results-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.recovery-search-wrap {
+  flex: 1 1 240px;
+  max-width: 340px;
+}
+
+.recovery-results-split {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+  align-items: start;
+}
+
+.recovery-results-split.with-preview {
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+}
+
+.recovery-row-previewed {
+  background: #1f6feb1f;
+}
+
+.recovery-preview-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.recovery-preview-card {
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recovery-preview-card h4 {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f0f6fc;
+}
+
+.recovery-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: #8b949e;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #21262d;
+}
+
+.recovery-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recovery-preview-image-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid #21262d;
+  background-color: #161b22;
+  background-image:
+    linear-gradient(45deg, #0d1117 25%, transparent 25%),
+    linear-gradient(-45deg, #0d1117 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #0d1117 75%),
+    linear-gradient(-45deg, transparent 75%, #0d1117 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  max-height: 280px;
+  overflow: hidden;
+}
+
+.recovery-preview-image {
+  max-width: 100%;
+  max-height: 256px;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.recovery-preview-text,
+.recovery-preview-hex {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid #21262d;
+  background: #161b22;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #c9d1d9;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.recovery-preview-hex {
+  color: #79c0ff;
+  white-space: pre;
+  word-break: normal;
+}
+
+.recovery-preview-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.recovery-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.recovery-partition-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.recovery-partition-card {
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.recovery-partition-card strong {
+  font-size: 13.5px;
+  color: #f0f6fc;
+}
+
+.recovery-repair-types-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.recovery-repair-type-card {
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recovery-repair-type-card strong {
+  font-size: 13.5px;
+  color: #f0f6fc;
+}
+
+.recovery-repair-type-card .muted {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.recovery-repair-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.recovery-diagnostic-list {
+  list-style: disc;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #c9d1d9;
+  line-height: 1.45;
+}
+
+@media (max-width: 1080px) {
+  .recovery-results-split.with-preview {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 820px) {
   .shell {
     grid-template-columns: 1fr;

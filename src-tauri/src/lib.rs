@@ -38,7 +38,14 @@ use storage::{
     },
     recovery::{
         RecoverableFile, RecoveryExtractReport, RecoveryProgressEvent, RecoveryScanReport,
-        extract_carved_files, scan_block_device,
+        extract_carved_files,
+        repair::{FileRepairReport, repair_corrupted_file as run_repair_corrupted_file},
+        scan_block_device,
+        wizard::{
+            FilePreview, LostPartitionCandidate, RecycleBinItem, preview_block_file,
+            restore_recycle_bin_items as run_restore_recycle_bin_items,
+            scan_lost_partitions_block_device, scan_recycle_bin as run_scan_recycle_bin,
+        },
     },
     verify::{OsBlockDevice, VerifyMode, VerifyProgressEvent, VerifyReport, run_verify},
     wipe::{WipeMode, WipeProgressEvent, WipeReport, run_restore_soft_clean, run_wipe},
@@ -579,6 +586,82 @@ fn cancel_recovery_operation(state: tauri::State<'_, RecoveryCancelState>) -> bo
 }
 
 #[tauri::command]
+async fn scan_recycle_bin(drive_or_path: Option<String>) -> Result<Vec<RecycleBinItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || run_scan_recycle_bin(drive_or_path.as_deref()))
+        .await
+        .map_err(|err| format!("Recycle Bin scan task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn restore_recycle_bin_items(
+    items: Vec<RecycleBinItem>,
+    output_dir: String,
+) -> Result<RecoveryExtractReport, String> {
+    let trimmed = output_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Restore output directory cannot be empty".to_string());
+    }
+    let out_dir = output_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_restore_recycle_bin_items(&items, Path::new(&out_dir))
+    })
+    .await
+    .map_err(|err| format!("Recycle Bin restore task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn scan_lost_partitions(
+    device: StorageDevice,
+    on_event: tauri::ipc::Channel<RecoveryProgressEvent>,
+    state: tauri::State<'_, RecoveryCancelState>,
+) -> Result<Vec<LostPartitionCandidate>, String> {
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open_read_only(&device)?;
+        scan_lost_partitions_block_device(&device, &mut block_dev, &cancel, |evt| {
+            if let Err(err) = on_event.send(evt) {
+                eprintln!("Lost partition scan progress channel closed: {err}");
+            }
+        })
+    })
+    .await
+    .map_err(|err| format!("Lost partition scan worker task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn preview_carved_file(
+    device: StorageDevice,
+    item: RecoverableFile,
+) -> Result<FilePreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open_read_only(&device)?;
+        preview_block_file(&mut block_dev, &item)
+    })
+    .await
+    .map_err(|err| format!("File preview task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn repair_corrupted_file(
+    input_path: String,
+    output_path: String,
+) -> Result<FileRepairReport, String> {
+    if input_path.trim().is_empty() {
+        return Err("Input file path cannot be empty".to_string());
+    }
+    if output_path.trim().is_empty() {
+        return Err("Output file path cannot be empty".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        run_repair_corrupted_file(Path::new(&input_path), Path::new(&output_path))
+    })
+    .await
+    .map_err(|err| format!("File repair task failed: {err}"))?
+}
+
+#[tauri::command]
 async fn inspect_device_health(device: StorageDevice) -> Result<DeviceHealthReport, String> {
     tauri::async_runtime::spawn_blocking(move || inspect_storage_device_health(&device))
         .await
@@ -662,6 +745,11 @@ pub fn run() {
             scan_deleted_files,
             recover_carved_files,
             cancel_recovery_operation,
+            scan_recycle_bin,
+            restore_recycle_bin_items,
+            scan_lost_partitions,
+            preview_carved_file,
+            repair_corrupted_file,
             inspect_device_health,
             inspect_windows_image,
             create_bootable_windows_disk,
