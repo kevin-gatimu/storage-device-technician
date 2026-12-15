@@ -387,8 +387,15 @@ fn open_raw_device(path: &str, read_only: bool) -> Result<std::fs::File, String>
             .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
     }
 
-    opts.open(path)
-        .map_err(|err| format!("Failed to open Windows raw device '{path}': {err}"))
+    opts.open(path).map_err(|err| {
+        if err.kind() == ErrorKind::PermissionDenied {
+            format!(
+                "Failed to open Windows raw device '{path}': {err}. Administrator privileges are required — run Storage Device Technician as Administrator."
+            )
+        } else {
+            format!("Failed to open Windows raw device '{path}': {err}")
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
