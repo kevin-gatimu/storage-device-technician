@@ -1,3 +1,5 @@
+#![cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+
 //! Windows Subsystem for Linux (WSL 2) detection and raw block device bridge.
 //!
 //! Enables formatting external drives with Linux filesystems (`ext4`, `btrfs`, `xfs`)

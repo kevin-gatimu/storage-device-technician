@@ -111,6 +111,7 @@ pub struct BootableWindowsReport {
 }
 
 /// Parses `dism /Get-WimInfo` stdout into structured `WindowsEdition` records.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn parse_dism_wim_info(output: &str) -> Vec<WindowsEdition> {
     let mut editions = Vec::new();
     let mut current: Option<WindowsEdition> = None;

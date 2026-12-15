@@ -935,6 +935,7 @@ fn inspect_macos_native(device: &StorageDevice) -> Result<DeviceHealthReport, St
     })
 }
 
+#[allow(dead_code)]
 fn unknown_health_report(device: &StorageDevice, source: &str) -> DeviceHealthReport {
     let usb_info = if device.bus_type.eq_ignore_ascii_case("usb") {
         Some(UsbControllerInfo {
