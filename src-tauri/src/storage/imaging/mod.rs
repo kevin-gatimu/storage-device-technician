@@ -1,5 +1,6 @@
 //! Streaming raw disk image backup and verified restore engine.
 
+pub mod files;
 pub mod sha256;
 
 use std::fs::File;

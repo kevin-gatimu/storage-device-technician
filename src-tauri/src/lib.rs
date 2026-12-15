@@ -11,7 +11,11 @@ use storage::{
     benchmark::{BenchmarkConfig, BenchmarkProgressEvent, BenchmarkReport, run_benchmark},
     format::{FormatRequest, OperationResult, format_device, validate_format_request},
     health::{DeviceHealthReport, inspect_device_health as inspect_storage_device_health},
-    imaging::{ImageProgressEvent, ImageReport, path_is_on_device_mounts, run_backup, run_restore},
+    imaging::{
+        ImageProgressEvent, ImageReport,
+        files::{FileBackupProgressEvent, FileBackupReport, run_folder_backup, run_folder_restore},
+        path_is_on_device_mounts, run_backup, run_restore,
+    },
     partition::{
         PartitionScheme, PartitionTableInfo, initialize_device_partition_table,
         inspect_block_device,
@@ -223,6 +227,78 @@ fn cancel_image_operation(state: tauri::State<'_, ImageCancelState>) -> bool {
 }
 
 #[tauri::command]
+async fn start_folder_backup(
+    source_dir: String,
+    destination_dir: String,
+    verify_checksums: bool,
+    on_event: tauri::ipc::Channel<FileBackupProgressEvent>,
+    state: tauri::State<'_, ImageCancelState>,
+) -> Result<FileBackupReport, String> {
+    if source_dir.trim().is_empty() {
+        return Err("Source folder path cannot be empty".to_string());
+    }
+    if destination_dir.trim().is_empty() {
+        return Err("Destination folder path cannot be empty".to_string());
+    }
+
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_folder_backup(
+            Path::new(&source_dir),
+            Path::new(&destination_dir),
+            verify_checksums,
+            &cancel,
+            |evt| {
+                if let Err(err) = on_event.send(evt) {
+                    eprintln!("Folder backup progress channel closed: {err}");
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("Folder backup worker task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn start_folder_restore(
+    backup_dir: String,
+    target_dir: String,
+    overwrite_existing: bool,
+    verify_checksums: bool,
+    on_event: tauri::ipc::Channel<FileBackupProgressEvent>,
+    state: tauri::State<'_, ImageCancelState>,
+) -> Result<FileBackupReport, String> {
+    if backup_dir.trim().is_empty() {
+        return Err("Backup folder path cannot be empty".to_string());
+    }
+    if target_dir.trim().is_empty() {
+        return Err("Target folder path cannot be empty".to_string());
+    }
+
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_folder_restore(
+            Path::new(&backup_dir),
+            Path::new(&target_dir),
+            overwrite_existing,
+            verify_checksums,
+            &cancel,
+            |evt| {
+                if let Err(err) = on_event.send(evt) {
+                    eprintln!("Folder restore progress channel closed: {err}");
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("Folder restore worker task failed: {err}"))?
+}
+
+#[tauri::command]
 async fn start_wipe_device(
     device: StorageDevice,
     mode: WipeMode,
@@ -377,6 +453,8 @@ pub fn run() {
             format_storage_device,
             start_disk_backup,
             start_disk_restore,
+            start_folder_backup,
+            start_folder_restore,
             cancel_image_operation,
             start_wipe_device,
             restore_soft_clean,
