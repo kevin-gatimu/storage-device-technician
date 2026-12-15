@@ -8,9 +8,8 @@ fn get_platform_capabilities() -> PlatformCapabilities {
 }
 
 #[tauri::command]
-fn list_storage_devices() -> Vec<StorageDevice> {
-    // Platform-specific enumeration lands in the device-discovery task slice.
-    Vec::new()
+fn list_storage_devices() -> Result<Vec<StorageDevice>, String> {
+    storage::discovery::discover_devices()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

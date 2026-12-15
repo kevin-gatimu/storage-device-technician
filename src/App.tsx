@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
 
@@ -21,65 +21,182 @@ interface StorageDevice {
   mountPoints: string[];
 }
 
-const TOOL_MODULES = [
+type ToolSafetyMode = "read-only" | "mixed" | "destructive";
+
+interface ToolModule {
+  id: string;
+  name: string;
+  summary: string;
+  safetyMode: ToolSafetyMode;
+}
+
+const TOOL_MODULES: readonly ToolModule[] = [
   {
     id: "verify",
     name: "Fake Capacity & Surface Verify",
     summary: "Fast binary-search probe and full unbuffered write/read verification.",
+    safetyMode: "destructive",
   },
   {
     id: "benchmark",
     name: "Read / Write Speed Test",
     summary: "Sequential 1 MiB and Random 4K throughput, IOPS, and latency percentiles.",
+    safetyMode: "mixed",
   },
   {
     id: "format",
     name: "Format Device",
     summary: "FAT32 (>32 GB), exFAT, NTFS, and ext4 with cluster alignment.",
+    safetyMode: "destructive",
   },
   {
     id: "partition",
     name: "Partition Manager",
     summary: "Inspect, create, resize, and repair GPT and MBR partition tables.",
+    safetyMode: "destructive",
   },
   {
     id: "backup",
     name: "Backup & Restore Image",
     summary: "Block-level .img backup/restore with zstd compression and checksums.",
+    safetyMode: "mixed",
   },
   {
     id: "recovery",
     name: "Retrieve Deleted Items",
     summary: "Signature carving and filesystem-aware recovery to a separate target.",
+    safetyMode: "read-only",
   },
   {
     id: "wipe",
     name: "Low-Level Wipe & Soft Clean",
     summary: "Irreversible NIST/zero/random wipe or reversible metadata clean.",
+    safetyMode: "destructive",
   },
   {
     id: "health",
     name: "S.M.A.R.T. & USB Inspector",
     summary: "Drive health, wear level, temperature, and controller VID/PID checks.",
+    safetyMode: "read-only",
   },
-] as const;
+];
+
+const CAPACITY_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1000 && unitIndex < CAPACITY_UNITS.length - 1) {
+    value /= 1000;
+    unitIndex += 1;
+  }
+  if (unitIndex === 0) {
+    return `${Math.round(value)} B`;
+  }
+  return `${value.toFixed(1)} ${CAPACITY_UNITS[unitIndex]}`;
+}
+
+function formatSectorSize(sectorSize: number): string {
+  if (!Number.isFinite(sectorSize) || sectorSize <= 0) {
+    return "Unknown";
+  }
+  return `${sectorSize} B`;
+}
+
+function formatMountPoints(mountPoints: string[]): string {
+  return mountPoints.length > 0 ? mountPoints.join(", ") : "Unmounted";
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  return "Unable to enumerate connected storage devices.";
+}
 
 function App() {
   const [caps, setCaps] = useState<PlatformCapabilities | null>(null);
   const [devices, setDevices] = useState<StorageDevice[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState<boolean>(true);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [activeTool, setActiveTool] = useState<string>(TOOL_MODULES[0].id);
+  const [targetArmed, setTargetArmed] = useState<boolean>(false);
+
+  const deviceRequestSeq = useRef(0);
+
+  const refreshDevices = useCallback(async () => {
+    const requestId = ++deviceRequestSeq.current;
+    setLoadingDevices(true);
+    setDevicesError(null);
+
+    try {
+      const list = await invoke<StorageDevice[]>("list_storage_devices");
+      if (requestId !== deviceRequestSeq.current) {
+        return;
+      }
+      setDevices(list);
+      setSelectedDeviceId((prev) =>
+        prev && list.some((dev) => dev.id === prev) ? prev : null,
+      );
+    } catch (err) {
+      if (requestId !== deviceRequestSeq.current) {
+        return;
+      }
+      setDevices([]);
+      setSelectedDeviceId(null);
+      setTargetArmed(false);
+      setDevicesError(formatErrorMessage(err));
+    } finally {
+      if (requestId === deviceRequestSeq.current) {
+        setLoadingDevices(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     void invoke<PlatformCapabilities>("get_platform_capabilities")
       .then(setCaps)
       .catch(() => setCaps(null));
-    void invoke<StorageDevice[]>("list_storage_devices")
-      .then(setDevices)
-      .catch(() => setDevices([]));
-  }, []);
+    void refreshDevices();
+  }, [refreshDevices]);
 
   const currentModule =
     TOOL_MODULES.find((item) => item.id === activeTool) ?? TOOL_MODULES[0];
+
+  const selectedDevice =
+    devices.find((dev) => dev.id === selectedDeviceId) ?? null;
+
+  const isSelectedSystemDisk = selectedDevice?.isSystemDisk === true;
+  const isTargetArmed =
+    Boolean(selectedDevice) &&
+    !isSelectedSystemDisk &&
+    currentModule.safetyMode !== "read-only" &&
+    targetArmed;
+
+  const handleSelectTool = (toolId: string) => {
+    setActiveTool(toolId);
+    setTargetArmed(false);
+  };
+
+  const handleSelectDevice = (device: StorageDevice) => {
+    setSelectedDeviceId(device.id);
+    setTargetArmed(false);
+  };
+
+  const handleToggleArm = () => {
+    if (!selectedDevice || selectedDevice.isSystemDisk) {
+      setTargetArmed(false);
+      return;
+    }
+    setTargetArmed((prev) => !prev);
+  };
 
   return (
     <div className="shell">
@@ -99,7 +216,7 @@ function App() {
               key={mod.id}
               type="button"
               className={mod.id === activeTool ? "nav-item active" : "nav-item"}
-              onClick={() => setActiveTool(mod.id)}
+              onClick={() => handleSelectTool(mod.id)}
             >
               {mod.name}
             </button>
@@ -113,25 +230,265 @@ function App() {
             <h2>{currentModule.name}</h2>
             <p className="muted">{currentModule.summary}</p>
           </div>
-          <span className="badge">System Disk Protected</span>
+          <span className="badge badge-protected-pill">
+            System Disk Protection Active
+          </span>
         </header>
 
-        <section className="panel">
-          <h3>Connected Storage Devices</h3>
-          {devices.length === 0 ? (
-            <p className="muted">
-              No devices enumerated yet — cross-platform discovery module is ready
-              to be implemented in <code>src-tauri/src/storage/</code>.
-            </p>
+        <section className="panel" aria-label="Device Discovery">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <h3>Connected Storage Devices</h3>
+              {!loadingDevices && !devicesError && (
+                <span className="count-pill">{devices.length} detected</span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => void refreshDevices()}
+              disabled={loadingDevices}
+            >
+              {loadingDevices ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
+
+          {devicesError && (
+            <div className="banner banner-error" role="alert">
+              <div className="banner-body">
+                <strong>Device enumeration failed</strong>
+                <p>{devicesError}</p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void refreshDevices()}
+                disabled={loadingDevices}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {loadingDevices && devices.length === 0 ? (
+            <div className="state-box" role="status" aria-live="polite">
+              <span className="spinner" aria-hidden="true" />
+              <span>Scanning connected storage devices...</span>
+            </div>
+          ) : !devicesError && devices.length === 0 ? (
+            <div className="state-box state-empty">
+              <p>No storage devices found.</p>
+              <p className="muted">
+                Connect a drive or click Refresh to re-scan attached physical
+                disks.
+              </p>
+            </div>
           ) : (
-            <ul className="device-list">
-              {devices.map((dev) => (
-                <li key={dev.id} className="device-row">
-                  <span>{dev.name}</span>
-                  <span className="muted">{dev.id}</span>
-                </li>
-              ))}
+            <ul
+              className="device-list"
+              aria-busy={loadingDevices}
+              aria-label="Storage device list"
+            >
+              {devices.map((dev) => {
+                const isSelected = dev.id === selectedDeviceId;
+                const rowClasses = [
+                  "device-card",
+                  isSelected ? "selected" : "",
+                  dev.isSystemDisk ? "system-disk" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+
+                return (
+                  <li key={dev.id}>
+                    <button
+                      type="button"
+                      className={rowClasses}
+                      aria-pressed={isSelected}
+                      onClick={() => handleSelectDevice(dev)}
+                    >
+                      <div className="device-card-top">
+                        <div className="device-title-row">
+                          <span className="device-name">
+                            {dev.name || "Unnamed Storage Device"}
+                          </span>
+                          {dev.removable && (
+                            <span className="badge badge-removable">
+                              Removable
+                            </span>
+                          )}
+                          {dev.isSystemDisk && (
+                            <span className="badge badge-protected">
+                              System Disk (Protected)
+                            </span>
+                          )}
+                        </div>
+                        <span className="device-capacity">
+                          {formatBytes(dev.reportedBytes)}
+                        </span>
+                      </div>
+
+                      <div className="device-meta">
+                        <span className="mono" title="Device identifier">
+                          {dev.id}
+                        </span>
+                        <span>Bus: {dev.busType || "Unknown"}</span>
+                        <span>
+                          Sector: {formatSectorSize(dev.logicalSectorSize)}
+                        </span>
+                        <span>
+                          Mounts: {formatMountPoints(dev.mountPoints)}
+                        </span>
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
+          )}
+        </section>
+
+        <section className="panel" aria-label="Active Tool Workspace">
+          <div className="panel-header">
+            <h3>Target Device — {currentModule.name}</h3>
+            {selectedDevice && (
+              <span
+                className={
+                  selectedDevice.isSystemDisk
+                    ? "badge badge-blocked"
+                    : currentModule.safetyMode === "read-only"
+                      ? "badge badge-readonly"
+                      : isTargetArmed
+                        ? "badge badge-armed"
+                        : "badge badge-neutral"
+                }
+              >
+                {selectedDevice.isSystemDisk
+                  ? "Read-only / Destructive Actions Blocked"
+                  : currentModule.safetyMode === "read-only"
+                    ? "Read-Only Operation"
+                    : isTargetArmed
+                      ? "Target Armed"
+                      : "Target Not Armed"}
+              </span>
+            )}
+          </div>
+
+          {!selectedDevice ? (
+            <div className="state-box state-empty">
+              <p>No target device selected.</p>
+              <p className="muted">
+                Select a device from Connected Storage Devices above to view its
+                summary and configure {currentModule.name}.
+              </p>
+            </div>
+          ) : (
+            <div className="workspace-body">
+              <div className="workspace-summary-header">
+                <div className="device-title-row">
+                  <strong>
+                    {selectedDevice.name || "Unnamed Storage Device"}
+                  </strong>
+                  {selectedDevice.removable && (
+                    <span className="badge badge-removable">Removable</span>
+                  )}
+                  {selectedDevice.isSystemDisk && (
+                    <span className="badge badge-protected">
+                      System Disk (Protected)
+                    </span>
+                  )}
+                </div>
+                <span className="device-capacity">
+                  {formatBytes(selectedDevice.reportedBytes)}
+                </span>
+              </div>
+
+              <dl className="summary-grid">
+                <div className="summary-item">
+                  <dt>Device ID</dt>
+                  <dd className="mono">{selectedDevice.id}</dd>
+                </div>
+                <div className="summary-item">
+                  <dt>Capacity</dt>
+                  <dd>
+                    {formatBytes(selectedDevice.reportedBytes)}{" "}
+                    <span className="muted">
+                      ({selectedDevice.reportedBytes.toLocaleString()} bytes)
+                    </span>
+                  </dd>
+                </div>
+                <div className="summary-item">
+                  <dt>Bus Type</dt>
+                  <dd>{selectedDevice.busType || "Unknown"}</dd>
+                </div>
+                <div className="summary-item">
+                  <dt>Logical Sector Size</dt>
+                  <dd>{formatSectorSize(selectedDevice.logicalSectorSize)}</dd>
+                </div>
+                <div className="summary-item">
+                  <dt>Mount Points</dt>
+                  <dd>{formatMountPoints(selectedDevice.mountPoints)}</dd>
+                </div>
+                <div className="summary-item">
+                  <dt>Removable Media</dt>
+                  <dd>{selectedDevice.removable ? "Yes" : "No (Fixed)"}</dd>
+                </div>
+              </dl>
+
+              {selectedDevice.isSystemDisk ? (
+                <div className="banner banner-blocked" role="status">
+                  <div className="banner-body">
+                    <strong>Read-only / destructive actions blocked</strong>
+                    <p>
+                      {selectedDevice.name} (<span className="mono">{selectedDevice.id}</span>) is
+                      marked as a system disk. Write-verify, format, partition,
+                      wipe, and image restore actions are blocked and cannot be
+                      armed on this device.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-blocked"
+                    disabled
+                    aria-disabled="true"
+                  >
+                    Destructive Actions Blocked
+                  </button>
+                </div>
+              ) : currentModule.safetyMode === "read-only" ? (
+                <div className="banner banner-info">
+                  <div className="banner-body">
+                    <strong>Non-destructive target ready</strong>
+                    <p>
+                      {currentModule.name} does not overwrite data on the
+                      selected source device.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="banner banner-caution">
+                  <div className="banner-body">
+                    <strong>
+                      {isTargetArmed
+                        ? "Target armed for this session"
+                        : "Target disarmed (safe default)"}
+                    </strong>
+                    <p>
+                      {currentModule.safetyMode === "mixed"
+                        ? "This tool includes destructive write operations. Explicitly arm the target before running write or restore actions."
+                        : "This tool performs destructive disk writes. Explicitly arm the target before executing any operation."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className={isTargetArmed ? "btn-armed" : "btn-secondary"}
+                    onClick={handleToggleArm}
+                  >
+                    {isTargetArmed ? "Disarm Target" : "Arm Target"}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </section>
 

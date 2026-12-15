@@ -1,3 +1,5 @@
+pub mod discovery;
+
 use serde::Serialize;
 
 /// Supported operating system target for storage operations.
@@ -12,7 +14,7 @@ pub struct PlatformCapabilities {
 }
 
 /// Logical representation of a physical or removable storage device.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageDevice {
     pub id: String,
