@@ -56,6 +56,10 @@
 }
 
 .nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
@@ -64,6 +68,32 @@
   border-radius: 6px;
   cursor: pointer;
   font-size: 13px;
+}
+
+.nav-item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.running-dot {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1;
+  color: #3fb950;
+  animation: sdt-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes sdt-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.38;
+    transform: scale(0.82);
+  }
 }
 
 .nav-item:hover:not(:disabled) {
@@ -2321,4 +2351,81 @@
 
 .updater-msg-error {
   color: #ffa198;
+}
+
+/* Concurrent Multi-Tab Background Tasks & Persistent Slots */
+.active-tasks-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  background: #161b22;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+}
+
+.active-tasks-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #8b949e;
+  white-space: nowrap;
+}
+
+.active-tasks-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid #2ea04366;
+  background: #2386361f;
+  color: #e6edf3;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.task-pill:hover {
+  border-color: #3fb950;
+  background: #23863638;
+}
+
+.task-pill.active {
+  border-color: #58a6ff;
+  background: #1f6feb26;
+}
+
+.task-pill:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 2px;
+}
+
+.task-pill-sep {
+  color: #8b949e;
+}
+
+.task-pill-action {
+  color: #79c0ff;
+  font-weight: 600;
+}
+
+.tool-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tool-slot.tool-slot-hidden {
+  display: none;
 }

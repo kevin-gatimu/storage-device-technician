@@ -21,6 +21,7 @@ use storage::{
         files::{FileBackupProgressEvent, FileBackupReport, run_folder_backup, run_folder_restore},
         path_is_on_device_mounts, run_backup, run_restore,
     },
+    jobs::{JobManager, JobSummary},
     partition::{
         PartitionScheme, PartitionTableInfo, enrich_partition_table_with_os,
         initialize_device_partition_table, inspect_block_device,
@@ -69,17 +70,28 @@ fn list_storage_devices() -> Result<Vec<StorageDevice>, String> {
 }
 
 #[tauri::command]
+fn list_active_jobs(jobs: tauri::State<'_, JobManager>) -> Vec<JobSummary> {
+    jobs.list_active_jobs()
+}
+
+#[tauri::command]
+fn cancel_job(job_id: String, jobs: tauri::State<'_, JobManager>) -> bool {
+    jobs.cancel_job(&job_id)
+}
+
+#[tauri::command]
 async fn start_verify_device(
     device: StorageDevice,
     mode: VerifyMode,
     on_event: tauri::ipc::Channel<VerifyProgressEvent>,
-    state: tauri::State<'_, VerifyCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<VerifyReport, String> {
     storage::assert_destructive_allowed(&device)?;
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job("verify", &device.id, &device.name, "Verify Capacity", true)?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open(&device)?;
         run_verify(&device, &mut block_dev, mode, &cancel, |evt| {
             if let Err(err) = on_event.send(evt) {
@@ -92,8 +104,12 @@ async fn start_verify_device(
 }
 
 #[tauri::command]
-fn cancel_verify_operation(state: tauri::State<'_, VerifyCancelState>) -> bool {
+fn cancel_verify_operation(
+    state: tauri::State<'_, VerifyCancelState>,
+    jobs: tauri::State<'_, JobManager>,
+) -> bool {
     state.0.store(true, Ordering::SeqCst);
+    jobs.cancel_tool_jobs("verify");
     true
 }
 
@@ -102,15 +118,27 @@ async fn start_speed_benchmark(
     device: StorageDevice,
     config: BenchmarkConfig,
     on_event: tauri::ipc::Channel<BenchmarkProgressEvent>,
-    state: tauri::State<'_, BenchmarkCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<BenchmarkReport, String> {
     if config.include_writes {
         storage::assert_destructive_allowed(&device)?;
     }
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let label = if config.include_writes {
+        "Read/Write Speed Benchmark"
+    } else {
+        "Read Speed Benchmark"
+    };
+    let lease = jobs.start_job(
+        "benchmark",
+        &device.id,
+        &device.name,
+        label,
+        config.include_writes,
+    )?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = if config.include_writes {
             OsBlockDevice::open(&device)?
         } else {
@@ -127,8 +155,12 @@ async fn start_speed_benchmark(
 }
 
 #[tauri::command]
-fn cancel_benchmark_operation(state: tauri::State<'_, BenchmarkCancelState>) -> bool {
+fn cancel_benchmark_operation(
+    state: tauri::State<'_, BenchmarkCancelState>,
+    jobs: tauri::State<'_, JobManager>,
+) -> bool {
     state.0.store(true, Ordering::SeqCst);
+    jobs.cancel_tool_jobs("benchmark");
     true
 }
 
@@ -149,22 +181,44 @@ async fn inspect_partition_table(device: StorageDevice) -> Result<PartitionTable
 async fn create_partition(
     device: StorageDevice,
     request: CreatePartitionRequest,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     storage::assert_destructive_allowed(&device)?;
-    tauri::async_runtime::spawn_blocking(move || run_create_partition(&device, &request))
-        .await
-        .map_err(|err| format!("Create partition task failed: {err}"))?
+    let lease = jobs.start_job(
+        "partition",
+        &device.id,
+        &device.name,
+        "Create Partition",
+        true,
+    )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        run_create_partition(&device, &request)
+    })
+    .await
+    .map_err(|err| format!("Create partition task failed: {err}"))?
 }
 
 #[tauri::command]
 async fn delete_partition(
     device: StorageDevice,
     partition_index: u32,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     storage::assert_destructive_allowed(&device)?;
-    tauri::async_runtime::spawn_blocking(move || run_delete_partition(&device, partition_index))
-        .await
-        .map_err(|err| format!("Delete partition task failed: {err}"))?
+    let lease = jobs.start_job(
+        "partition",
+        &device.id,
+        &device.name,
+        "Delete Partition",
+        true,
+    )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        run_delete_partition(&device, partition_index)
+    })
+    .await
+    .map_err(|err| format!("Delete partition task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -172,9 +226,18 @@ async fn resize_partition(
     device: StorageDevice,
     partition_index: u32,
     new_size_bytes: u64,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     validate_resize_request(&device, partition_index, new_size_bytes)?;
+    let lease = jobs.start_job(
+        "partition",
+        &device.id,
+        &device.name,
+        "Resize Partition",
+        true,
+    )?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         run_resize_partition(&device, partition_index, new_size_bytes)
     })
     .await
@@ -186,9 +249,18 @@ async fn merge_partitions(
     device: StorageDevice,
     primary_index: u32,
     secondary_index: u32,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     validate_merge_request(&device, primary_index, secondary_index)?;
+    let lease = jobs.start_job(
+        "partition",
+        &device.id,
+        &device.name,
+        "Merge Partitions",
+        true,
+    )?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         run_merge_partitions(&device, primary_index, secondary_index)
     })
     .await
@@ -199,11 +271,22 @@ async fn merge_partitions(
 async fn quick_partition_disk(
     device: StorageDevice,
     request: QuickPartitionRequest,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     validate_quick_partition(&device, &request)?;
-    tauri::async_runtime::spawn_blocking(move || run_quick_partition_disk(&device, &request))
-        .await
-        .map_err(|err| format!("Quick partition task failed: {err}"))?
+    let lease = jobs.start_job(
+        "partition",
+        &device.id,
+        &device.name,
+        "Quick Partition Disk",
+        true,
+    )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        run_quick_partition_disk(&device, &request)
+    })
+    .await
+    .map_err(|err| format!("Quick partition task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -260,13 +343,14 @@ async fn clone_disk_or_partition(
     source: StorageDevice,
     target: StorageDevice,
     on_event: tauri::ipc::Channel<ImageProgressEvent>,
-    state: tauri::State<'_, ImageCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     validate_clone_request(&source, &target)?;
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job("partition", &target.id, &target.name, "Clone Disk", true)?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut src = OsBlockDevice::open_read_only(&source)?;
         let mut dst = OsBlockDevice::open(&target)?;
         run_clone_block_device(&source, &target, &mut src, &mut dst, &cancel, |evt| {
@@ -283,6 +367,7 @@ async fn clone_disk_or_partition(
 async fn initialize_partition_table(
     device: StorageDevice,
     scheme: PartitionScheme,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     storage::assert_destructive_allowed(&device)?;
     if scheme == PartitionScheme::Raw {
@@ -291,22 +376,37 @@ async fn initialize_partition_table(
         );
     }
 
-    tauri::async_runtime::spawn_blocking(move || initialize_device_partition_table(&device, scheme))
-        .await
-        .map_err(|err| format!("Partition initialization task failed: {err}"))?
+    let lease = jobs.start_job(
+        "partition",
+        &device.id,
+        &device.name,
+        "Initialize Partition Table",
+        true,
+    )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        initialize_device_partition_table(&device, scheme)
+    })
+    .await
+    .map_err(|err| format!("Partition initialization task failed: {err}"))?
 }
 
 #[tauri::command]
 async fn format_storage_device(
     device: StorageDevice,
     request: FormatRequest,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     storage::assert_destructive_allowed(&device)?;
     validate_format_request(&device, &request)?;
+    let lease = jobs.start_job("format", &device.id, &device.name, "Format Volume", true)?;
 
-    tauri::async_runtime::spawn_blocking(move || format_device(&device, &request))
-        .await
-        .map_err(|err| format!("Format worker task failed: {err}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        format_device(&device, &request)
+    })
+    .await
+    .map_err(|err| format!("Format worker task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -315,7 +415,7 @@ async fn start_disk_backup(
     output_path: String,
     verify_checksum: bool,
     on_event: tauri::ipc::Channel<ImageProgressEvent>,
-    state: tauri::State<'_, ImageCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<ImageReport, String> {
     if output_path.trim().is_empty() {
         return Err("Backup output path cannot be empty".to_string());
@@ -327,10 +427,17 @@ async fn start_disk_backup(
         ));
     }
 
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job(
+        "backup",
+        &device.id,
+        &device.name,
+        "Disk Image Backup",
+        false,
+    )?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open_read_only(&device)?;
         run_backup(
             &device,
@@ -355,13 +462,20 @@ async fn start_disk_restore(
     input_path: String,
     expected_sha256: Option<String>,
     on_event: tauri::ipc::Channel<ImageProgressEvent>,
-    state: tauri::State<'_, ImageCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<ImageReport, String> {
     storage::assert_destructive_allowed(&device)?;
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job(
+        "backup",
+        &device.id,
+        &device.name,
+        "Disk Image Restore",
+        true,
+    )?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open(&device)?;
         run_restore(
             &device,
@@ -381,8 +495,13 @@ async fn start_disk_restore(
 }
 
 #[tauri::command]
-fn cancel_image_operation(state: tauri::State<'_, ImageCancelState>) -> bool {
+fn cancel_image_operation(
+    state: tauri::State<'_, ImageCancelState>,
+    jobs: tauri::State<'_, JobManager>,
+) -> bool {
     state.0.store(true, Ordering::SeqCst);
+    jobs.cancel_tool_jobs("backup");
+    jobs.cancel_tool_jobs("partition");
     true
 }
 
@@ -464,7 +583,7 @@ async fn start_wipe_device(
     mode: WipeMode,
     backup_path: Option<String>,
     on_event: tauri::ipc::Channel<WipeProgressEvent>,
-    state: tauri::State<'_, WipeCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<WipeReport, String> {
     storage::assert_destructive_allowed(&device)?;
     if mode == WipeMode::SoftClean {
@@ -480,10 +599,11 @@ async fn start_wipe_device(
         }
     }
 
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job("wipe", &device.id, &device.name, "Wipe Device", true)?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open(&device)?;
         run_wipe(
             &device,
@@ -506,10 +626,13 @@ async fn start_wipe_device(
 async fn restore_soft_clean(
     device: StorageDevice,
     backup_path: String,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<WipeReport, String> {
     storage::assert_destructive_allowed(&device)?;
+    let lease = jobs.start_job("wipe", &device.id, &device.name, "Restore Soft-Clean", true)?;
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open(&device)?;
         run_restore_soft_clean(&device, &mut block_dev, Path::new(&backup_path))
     })
@@ -518,8 +641,12 @@ async fn restore_soft_clean(
 }
 
 #[tauri::command]
-fn cancel_wipe_operation(state: tauri::State<'_, WipeCancelState>) -> bool {
+fn cancel_wipe_operation(
+    state: tauri::State<'_, WipeCancelState>,
+    jobs: tauri::State<'_, JobManager>,
+) -> bool {
     state.0.store(true, Ordering::SeqCst);
+    jobs.cancel_tool_jobs("wipe");
     true
 }
 
@@ -529,12 +656,19 @@ async fn scan_deleted_files(
     file_types: Vec<String>,
     max_results: u32,
     on_event: tauri::ipc::Channel<RecoveryProgressEvent>,
-    state: tauri::State<'_, RecoveryCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<RecoveryScanReport, String> {
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job(
+        "recovery",
+        &device.id,
+        &device.name,
+        "Scan Deleted Files",
+        false,
+    )?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open_read_only(&device)?;
         scan_block_device(
             &device,
@@ -580,8 +714,12 @@ async fn recover_carved_files(
 }
 
 #[tauri::command]
-fn cancel_recovery_operation(state: tauri::State<'_, RecoveryCancelState>) -> bool {
+fn cancel_recovery_operation(
+    state: tauri::State<'_, RecoveryCancelState>,
+    jobs: tauri::State<'_, JobManager>,
+) -> bool {
     state.0.store(true, Ordering::SeqCst);
+    jobs.cancel_tool_jobs("recovery");
     true
 }
 
@@ -613,12 +751,19 @@ async fn restore_recycle_bin_items(
 async fn scan_lost_partitions(
     device: StorageDevice,
     on_event: tauri::ipc::Channel<RecoveryProgressEvent>,
-    state: tauri::State<'_, RecoveryCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<Vec<LostPartitionCandidate>, String> {
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job(
+        "recovery",
+        &device.id,
+        &device.name,
+        "Scan Lost Partitions",
+        false,
+    )?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         let mut block_dev = OsBlockDevice::open_read_only(&device)?;
         scan_lost_partitions_block_device(&device, &mut block_dev, &cancel, |evt| {
             if let Err(err) = on_event.send(evt) {
@@ -680,14 +825,21 @@ async fn create_bootable_windows_disk(
     device: StorageDevice,
     request: BootableWindowsRequest,
     on_event: tauri::ipc::Channel<BootableProgressEvent>,
-    state: tauri::State<'_, BootableCancelState>,
+    jobs: tauri::State<'_, JobManager>,
 ) -> Result<BootableWindowsReport, String> {
     storage::assert_destructive_allowed(&device)?;
     validate_bootable_request(&device, &request)?;
-    state.0.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.0);
+    let lease = jobs.start_job(
+        "bootable",
+        &device.id,
+        &device.name,
+        "Create Bootable Windows USB",
+        true,
+    )?;
+    let cancel = lease.cancel_token();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
         run_create_bootable_windows_disk(&device, &request, &cancel, |evt| {
             if let Err(err) = on_event.send(evt) {
                 eprintln!("Bootable progress channel closed: {err}");
@@ -699,8 +851,12 @@ async fn create_bootable_windows_disk(
 }
 
 #[tauri::command]
-fn cancel_bootable_operation(state: tauri::State<'_, BootableCancelState>) -> bool {
+fn cancel_bootable_operation(
+    state: tauri::State<'_, BootableCancelState>,
+    jobs: tauri::State<'_, JobManager>,
+) -> bool {
     state.0.store(true, Ordering::SeqCst);
+    jobs.cancel_tool_jobs("bootable");
     true
 }
 
@@ -713,6 +869,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
+        .manage(JobManager::new())
         .manage(VerifyCancelState(Arc::new(AtomicBool::new(false))))
         .manage(BenchmarkCancelState(Arc::new(AtomicBool::new(false))))
         .manage(ImageCancelState(Arc::new(AtomicBool::new(false))))
@@ -722,6 +879,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,
             list_storage_devices,
+            list_active_jobs,
+            cancel_job,
             start_verify_device,
             cancel_verify_operation,
             start_speed_benchmark,

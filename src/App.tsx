@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { VerifyPanel } from "./components/VerifyPanel";
 import { BenchmarkPanel } from "./components/BenchmarkPanel";
@@ -118,10 +118,37 @@ function App() {
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [activeTool, setActiveTool] = useState<string>(TOOL_MODULES[0].id);
-  const [targetArmed, setTargetArmed] = useState<boolean>(false);
-  const [isOperationRunning, setIsOperationRunning] = useState<boolean>(false);
+  const [armedDeviceIds, setArmedDeviceIds] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [runningByTool, setRunningByTool] = useState<Record<string, boolean>>(
+    {},
+  );
 
   const deviceRequestSeq = useRef(0);
+
+  const setToolRunning = useCallback((toolId: string, running: boolean) => {
+    setRunningByTool((prev) => {
+      if (Boolean(prev[toolId]) === running) {
+        return prev;
+      }
+      return { ...prev, [toolId]: running };
+    });
+  }, []);
+
+  const toolRunningHandlers = useMemo(
+    () => ({
+      verify: (running: boolean) => setToolRunning("verify", running),
+      benchmark: (running: boolean) => setToolRunning("benchmark", running),
+      format: (running: boolean) => setToolRunning("format", running),
+      partition: (running: boolean) => setToolRunning("partition", running),
+      backup: (running: boolean) => setToolRunning("backup", running),
+      recovery: (running: boolean) => setToolRunning("recovery", running),
+      wipe: (running: boolean) => setToolRunning("wipe", running),
+      bootable: (running: boolean) => setToolRunning("bootable", running),
+    }),
+    [setToolRunning],
+  );
 
   const refreshDevices = useCallback(async () => {
     const requestId = ++deviceRequestSeq.current;
@@ -137,13 +164,22 @@ function App() {
       setSelectedDeviceId((prev) =>
         prev && list.some((dev) => dev.id === prev) ? prev : null,
       );
+      setArmedDeviceIds((prev) => {
+        const next: Record<string, boolean> = {};
+        for (const dev of list) {
+          if (!dev.isSystemDisk && prev[dev.id]) {
+            next[dev.id] = true;
+          }
+        }
+        return next;
+      });
     } catch (err) {
       if (requestId !== deviceRequestSeq.current) {
         return;
       }
       setDevices([]);
       setSelectedDeviceId(null);
-      setTargetArmed(false);
+      setArmedDeviceIds({});
       setDevicesError(
         formatErrorMessage(
           err,
@@ -156,6 +192,10 @@ function App() {
       }
     }
   }, []);
+
+  const handleOperationComplete = useCallback(() => {
+    void refreshDevices();
+  }, [refreshDevices]);
 
   useEffect(() => {
     void invoke<PlatformCapabilities>("get_platform_capabilities")
@@ -175,32 +215,30 @@ function App() {
     Boolean(selectedDevice) &&
     !isSelectedSystemDisk &&
     currentModule.safetyMode !== "read-only" &&
-    targetArmed;
+    Boolean(selectedDeviceId && armedDeviceIds[selectedDeviceId]);
+
+  const runningTools = TOOL_MODULES.filter(
+    (mod) => runningByTool[mod.id] === true,
+  );
+  const anyRunning = runningTools.length > 0;
 
   const handleSelectTool = (toolId: string) => {
-    if (isOperationRunning) {
-      return;
-    }
     setActiveTool(toolId);
-    setTargetArmed(false);
   };
 
   const handleSelectDevice = (device: StorageDevice) => {
-    if (isOperationRunning) {
-      return;
-    }
     setSelectedDeviceId(device.id);
-    setTargetArmed(false);
   };
 
   const handleToggleArm = () => {
-    if (isOperationRunning || !selectedDevice || selectedDevice.isSystemDisk) {
-      if (!isOperationRunning) {
-        setTargetArmed(false);
-      }
+    if (!selectedDevice || selectedDevice.isSystemDisk) {
       return;
     }
-    setTargetArmed((prev) => !prev);
+    const devId = selectedDevice.id;
+    setArmedDeviceIds((prev) => ({
+      ...prev,
+      [devId]: !prev[devId],
+    }));
   };
 
   return (
@@ -221,14 +259,22 @@ function App() {
               key={mod.id}
               type="button"
               className={mod.id === activeTool ? "nav-item active" : "nav-item"}
-              disabled={isOperationRunning && mod.id !== activeTool}
               onClick={() => handleSelectTool(mod.id)}
             >
-              {mod.name}
+              <span className="nav-item-label">{mod.name}</span>
+              {runningByTool[mod.id] === true && (
+                <span
+                  className="running-dot"
+                  title="Running in background"
+                  aria-label="Running"
+                >
+                  ●
+                </span>
+              )}
             </button>
           ))}
         </nav>
-        <UpdateChecker disabled={isOperationRunning} />
+        <UpdateChecker disabled={anyRunning} />
       </aside>
 
       <main className="main">
@@ -254,7 +300,7 @@ function App() {
               type="button"
               className="btn-secondary"
               onClick={() => void refreshDevices()}
-              disabled={loadingDevices || isOperationRunning}
+              disabled={loadingDevices}
             >
               {loadingDevices ? "Refreshing..." : "Refresh"}
             </button>
@@ -312,7 +358,6 @@ function App() {
                       type="button"
                       className={rowClasses}
                       aria-pressed={isSelected}
-                      disabled={isOperationRunning}
                       onClick={() => handleSelectDevice(dev)}
                     >
                       <div className="device-card-top">
@@ -325,10 +370,14 @@ function App() {
                               Removable
                             </span>
                           )}
-                          {dev.isSystemDisk && (
+                          {dev.isSystemDisk ? (
                             <span className="badge badge-protected">
                               System Disk (Protected)
                             </span>
+                          ) : (
+                            armedDeviceIds[dev.id] && (
+                              <span className="badge badge-armed">Armed</span>
+                            )
                           )}
                         </div>
                         <span className="device-capacity">
@@ -355,6 +404,38 @@ function App() {
             </ul>
           )}
         </section>
+
+        {anyRunning && (
+          <section
+            className="active-tasks-bar"
+            aria-label="Active Background Tasks"
+          >
+            <span className="active-tasks-label">Background Tasks</span>
+            <div className="active-tasks-pills">
+              {runningTools.map((mod) => (
+                <button
+                  key={mod.id}
+                  type="button"
+                  className={
+                    mod.id === activeTool ? "task-pill active" : "task-pill"
+                  }
+                  onClick={() => handleSelectTool(mod.id)}
+                >
+                  <span className="running-dot" aria-hidden="true">
+                    ●
+                  </span>
+                  <span>{mod.name} — Running</span>
+                  <span className="task-pill-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="task-pill-action">
+                    {mod.id === activeTool ? "Viewing" : "View"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
 
         <section className="panel" aria-label="Active Tool Workspace">
           <div className="panel-header">
@@ -490,7 +571,6 @@ function App() {
                   <button
                     type="button"
                     className={isTargetArmed ? "btn-armed" : "btn-secondary"}
-                    disabled={isOperationRunning}
                     onClick={handleToggleArm}
                   >
                     {isTargetArmed ? "Disarm Target" : "Arm Target"}
@@ -501,79 +581,132 @@ function App() {
           )}
         </section>
 
-        {activeTool === "verify" && (
+        <div
+          className={
+            activeTool === "verify" ? "tool-slot" : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "verify"}
+        >
           <VerifyPanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
-            onRunningChange={setIsOperationRunning}
+            onRunningChange={toolRunningHandlers.verify}
           />
-        )}
+        </div>
 
-        {activeTool === "benchmark" && (
+        <div
+          className={
+            activeTool === "benchmark"
+              ? "tool-slot"
+              : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "benchmark"}
+        >
           <BenchmarkPanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
-            onRunningChange={setIsOperationRunning}
+            onRunningChange={toolRunningHandlers.benchmark}
           />
-        )}
+        </div>
 
-        {activeTool === "format" && (
+        <div
+          className={
+            activeTool === "format" ? "tool-slot" : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "format"}
+        >
           <FormatPanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
             caps={caps}
-            onRunningChange={setIsOperationRunning}
-            onOperationComplete={() => void refreshDevices()}
+            onRunningChange={toolRunningHandlers.format}
+            onOperationComplete={handleOperationComplete}
           />
-        )}
+        </div>
 
-        {activeTool === "partition" && (
+        <div
+          className={
+            activeTool === "partition"
+              ? "tool-slot"
+              : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "partition"}
+        >
           <PartitionPanel
             selectedDevice={selectedDevice}
             devices={devices}
             isTargetArmed={isTargetArmed}
-            onRunningChange={setIsOperationRunning}
-            onOperationComplete={() => void refreshDevices()}
+            onRunningChange={toolRunningHandlers.partition}
+            onOperationComplete={handleOperationComplete}
           />
-        )}
+        </div>
 
-        {activeTool === "backup" && (
+        <div
+          className={
+            activeTool === "backup" ? "tool-slot" : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "backup"}
+        >
           <BackupPanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
-            onRunningChange={setIsOperationRunning}
-            onOperationComplete={() => void refreshDevices()}
+            onRunningChange={toolRunningHandlers.backup}
+            onOperationComplete={handleOperationComplete}
           />
-        )}
+        </div>
 
-        {activeTool === "recovery" && (
+        <div
+          className={
+            activeTool === "recovery"
+              ? "tool-slot"
+              : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "recovery"}
+        >
           <RecoveryPanel
             selectedDevice={selectedDevice}
-            onRunningChange={setIsOperationRunning}
+            onRunningChange={toolRunningHandlers.recovery}
           />
-        )}
+        </div>
 
-        {activeTool === "wipe" && (
+        <div
+          className={
+            activeTool === "wipe" ? "tool-slot" : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "wipe"}
+        >
           <WipePanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
-            onRunningChange={setIsOperationRunning}
-            onOperationComplete={() => void refreshDevices()}
+            onRunningChange={toolRunningHandlers.wipe}
+            onOperationComplete={handleOperationComplete}
           />
-        )}
+        </div>
 
-        {activeTool === "bootable" && (
+        <div
+          className={
+            activeTool === "bootable"
+              ? "tool-slot"
+              : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "bootable"}
+        >
           <BootablePanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
-            onRunningChange={setIsOperationRunning}
-            onOperationComplete={() => void refreshDevices()}
+            onRunningChange={toolRunningHandlers.bootable}
+            onOperationComplete={handleOperationComplete}
           />
-        )}
+        </div>
 
-        {activeTool === "health" && (
+        <div
+          className={
+            activeTool === "health" ? "tool-slot" : "tool-slot tool-slot-hidden"
+          }
+          aria-hidden={activeTool !== "health"}
+        >
           <HealthPanel selectedDevice={selectedDevice} />
-        )}
+        </div>
 
         {caps && (
           <section className="panel" aria-label="Runtime Backend">
