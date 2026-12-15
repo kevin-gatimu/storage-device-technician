@@ -1256,26 +1256,53 @@
 .partition-map-bar {
   display: flex;
   align-items: stretch;
-  gap: 3px;
+  gap: 4px;
   width: 100%;
-  min-height: 46px;
-  padding: 4px;
-  border-radius: 6px;
+  min-height: 68px;
+  padding: 5px;
+  border-radius: 8px;
   border: 1px solid #21262d;
   background: #0d1117;
   overflow: hidden;
 }
 
 .partition-map-segment {
-  min-width: 28px;
-  padding: 5px 8px;
-  border-radius: 4px;
+  min-width: 42px;
+  padding: 6px 9px;
+  border-radius: 5px;
   border: 1px solid transparent;
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 2px;
+  justify-content: space-between;
+  gap: 4px;
   overflow: hidden;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: transform 0.1s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.partition-map-segment:hover {
+  filter: brightness(1.1);
+}
+
+.partition-map-segment:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 1px;
+}
+
+.partition-map-segment.selected {
+  border-color: #f0f6fc;
+  box-shadow: 0 0 0 1px #58a6ff, inset 0 0 0 1px #58a6ff66;
+}
+
+.partition-map-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
 }
 
 .partition-map-label {
@@ -1287,6 +1314,36 @@
   text-overflow: ellipsis;
 }
 
+.partition-map-flags {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.map-flag-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #0d1117b3;
+  border: 1px solid #484f58;
+  color: #c9d1d9;
+}
+
+.map-flag-lock {
+  border-color: #e3b34180;
+  color: #f2cc60;
+}
+
+.partition-map-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
 .partition-map-size {
   font-size: 11px;
   color: #c9d1d9;
@@ -1295,9 +1352,36 @@
   text-overflow: ellipsis;
 }
 
+.partition-map-fs {
+  font-size: 10px;
+  font-weight: 600;
+  color: #8b949e;
+  flex-shrink: 0;
+}
+
+.partition-used-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: #0d111799;
+  overflow: hidden;
+}
+
+.partition-used-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #79c0ff;
+}
+
 .partition-map-unallocated {
-  background: #21262d80;
-  border-color: #30363d;
+  background: repeating-linear-gradient(
+    -45deg,
+    #161b22,
+    #161b22 6px,
+    #0d1117 6px,
+    #0d1117 12px
+  );
+  border: 1px dashed #484f58;
 }
 
 .partition-map-unallocated .partition-map-label,
@@ -1671,6 +1755,201 @@
   background: #30363d66;
   border-color: #484f58;
   color: #c9d1d9;
+}
+
+.smart-space-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.smart-space-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #2ea04366;
+  background: linear-gradient(90deg, #23863626, #1f6feb1a);
+  font-size: 13px;
+}
+
+.smart-space-banner strong {
+  color: #7ee787;
+}
+
+.partition-table tbody tr {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.partition-table tbody tr:hover {
+  background: #161b22;
+}
+
+.partition-table tbody tr.partition-row-selected {
+  background: #1f6feb22;
+}
+
+.partition-table tbody tr.partition-row-selected td:first-child {
+  box-shadow: inset 3px 0 0 #58a6ff;
+}
+
+.partition-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.partition-name-cell strong {
+  color: #f0f6fc;
+  font-size: 12.5px;
+}
+
+.partition-name-cell .muted {
+  font-size: 11.5px;
+}
+
+.partition-usage-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 120px;
+}
+
+.partition-usage-mini-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: #21262d;
+  overflow: hidden;
+}
+
+.partition-usage-mini-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #58a6ff;
+}
+
+.partition-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid #21262d;
+  background: #0d1117;
+}
+
+.partition-tab {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #c9d1d9;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.partition-tab:hover:not(:disabled) {
+  background: #161b22;
+  border-color: #30363d;
+}
+
+.partition-tab:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 1px;
+}
+
+.partition-tab.active {
+  background: #1f6feb26;
+  border-color: #388bfd;
+  color: #f0f6fc;
+}
+
+.partition-tab:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.partition-tab strong {
+  font-size: 13px;
+  color: #f0f6fc;
+}
+
+.partition-tab .muted {
+  font-size: 11.5px;
+}
+
+.partition-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.partition-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.partition-subcard {
+  background: #0d1117;
+  border: 1px solid #21262d;
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.partition-subcard h4 {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f0f6fc;
+}
+
+.unit-toggle {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.unit-toggle .preset-btn {
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.resize-slider-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid #21262d;
+  background: #161b22;
+}
+
+.partition-range-slider {
+  width: 100%;
+  accent-color: #58a6ff;
+  cursor: pointer;
+}
+
+.partition-range-slider:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.badge-info-pill {
+  background: #1f6feb26;
+  border-color: #388bfd66;
+  color: #79c0ff;
 }
 
 @media (max-width: 820px) {

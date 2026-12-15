@@ -1,5 +1,7 @@
 //! Pure-Rust MBR and GPT partition table inspection and OS-native partition table initialization.
 
+pub mod ops;
+
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{
@@ -31,6 +33,23 @@ pub struct PartitionEntry {
     pub size_bytes: u64,
     pub is_aligned_4k: bool,
     pub is_aligned_1m: bool,
+    pub drive_letter: Option<String>,
+    pub filesystem: Option<String>,
+    pub used_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub is_hidden: bool,
+    pub bitlocker_status: Option<String>,
+}
+
+/// Suggested partition extension into adjacent trailing unallocated disk space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartSpaceSuggestion {
+    pub partition_index: u32,
+    pub current_bytes: u64,
+    pub suggested_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub reason: String,
 }
 
 /// Complete partition table inspection report for a block device.
@@ -41,6 +60,8 @@ pub struct PartitionTableInfo {
     pub scheme: PartitionScheme,
     pub sector_size: u32,
     pub total_bytes: u64,
+    pub unallocated_bytes: u64,
+    pub smart_suggestions: Vec<SmartSpaceSuggestion>,
     pub partitions: Vec<PartitionEntry>,
 }
 
@@ -118,6 +139,64 @@ fn read_u64_le(slice: &[u8]) -> Result<u64, String> {
     Ok(u64::from_le_bytes(arr))
 }
 
+/// Minimum unallocated gap size (16 MiB) before recommending a partition extension.
+const SMART_SPACE_MIN_GAP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Detects unallocated gaps >= 16 MiB immediately following partitions so they can be extended.
+pub fn compute_smart_space_plan(
+    total_bytes: u64,
+    sector_size: u32,
+    partitions: &[PartitionEntry],
+) -> Vec<SmartSpaceSuggestion> {
+    if partitions.is_empty() || sector_size == 0 || total_bytes == 0 {
+        return Vec::new();
+    }
+
+    let sec_u64 = u64::from(sector_size);
+    let mut ordered: Vec<&PartitionEntry> = partitions.iter().collect();
+    ordered.sort_by_key(|p| (p.start_lba, p.index));
+
+    let mut suggestions = Vec::new();
+    for (idx, part) in ordered.iter().enumerate() {
+        let start_byte = part.start_lba.saturating_mul(sec_u64);
+        let end_byte = start_byte.saturating_add(part.size_bytes);
+        if end_byte >= total_bytes {
+            continue;
+        }
+
+        let next_boundary = if let Some(next_part) = ordered.get(idx + 1) {
+            next_part.start_lba.saturating_mul(sec_u64).min(total_bytes)
+        } else {
+            total_bytes
+        };
+
+        let gap = next_boundary.saturating_sub(end_byte);
+        if gap >= SMART_SPACE_MIN_GAP_BYTES {
+            let gap_mib = gap / (1024 * 1024);
+            suggestions.push(SmartSpaceSuggestion {
+                partition_index: part.index,
+                current_bytes: part.size_bytes,
+                suggested_bytes: part.size_bytes.saturating_add(gap),
+                reclaimable_bytes: gap,
+                reason: format!(
+                    "{gap_mib} MiB of unallocated space immediately follows partition {} and can be reclaimed by extending it",
+                    part.index
+                ),
+            });
+        }
+    }
+
+    suggestions
+}
+
+fn compute_unallocated_bytes(total_bytes: u64, partitions: &[PartitionEntry]) -> u64 {
+    let allocated = partitions
+        .iter()
+        .map(|p| p.size_bytes)
+        .fold(0u64, u64::saturating_add);
+    total_bytes.saturating_sub(allocated)
+}
+
 /// Inspects a block device's MBR/GPT structures directly via `BlockDevice` without mutating it.
 pub fn inspect_block_device<D: BlockDevice>(
     device_id: &str,
@@ -176,11 +255,16 @@ pub fn inspect_block_device<D: BlockDevice>(
             entry_size as usize,
         )?;
 
+        let unallocated_bytes = compute_unallocated_bytes(total_bytes, &partitions);
+        let smart_suggestions = compute_smart_space_plan(total_bytes, sector_size, &partitions);
+
         return Ok(PartitionTableInfo {
             device_id: device_id.to_string(),
             scheme: PartitionScheme::Gpt,
             sector_size,
             total_bytes,
+            unallocated_bytes,
+            smart_suggestions,
             partitions,
         });
     }
@@ -191,6 +275,8 @@ pub fn inspect_block_device<D: BlockDevice>(
             scheme: PartitionScheme::Raw,
             sector_size,
             total_bytes,
+            unallocated_bytes: total_bytes,
+            smart_suggestions: Vec::new(),
             partitions: Vec::new(),
         });
     }
@@ -215,14 +301,25 @@ pub fn inspect_block_device<D: BlockDevice>(
             size_bytes: num_sectors.saturating_mul(sec_u64),
             is_aligned_4k,
             is_aligned_1m,
+            drive_letter: None,
+            filesystem: None,
+            used_bytes: None,
+            free_bytes: None,
+            is_hidden: false,
+            bitlocker_status: None,
         });
     }
+
+    let unallocated_bytes = compute_unallocated_bytes(total_bytes, &partitions);
+    let smart_suggestions = compute_smart_space_plan(total_bytes, sector_size, &partitions);
 
     Ok(PartitionTableInfo {
         device_id: device_id.to_string(),
         scheme: PartitionScheme::Mbr,
         sector_size,
         total_bytes,
+        unallocated_bytes,
+        smart_suggestions,
         partitions,
     })
 }
@@ -302,6 +399,12 @@ fn parse_gpt_entries<D: BlockDevice>(
                 size_bytes,
                 is_aligned_4k,
                 is_aligned_1m,
+                drive_letter: None,
+                filesystem: None,
+                used_bytes: None,
+                free_bytes: None,
+                is_hidden: false,
+                bitlocker_status: None,
             });
         }
 
@@ -522,6 +625,167 @@ fn initialize_partition_table_os(
     ))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+struct RawWindowsPartitionMeta {
+    partition_number: u32,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    drive_letter: Option<String>,
+    #[serde(default)]
+    file_system: Option<String>,
+    #[serde(default)]
+    file_system_label: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    size_remaining: Option<u64>,
+    #[serde(default)]
+    is_hidden: Option<bool>,
+}
+
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+fn parse_windows_partition_metadata_json(json: &str) -> Vec<RawWindowsPartitionMeta> {
+    let trimmed = json.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Vec::new();
+    }
+
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+
+    let items = match parsed {
+        serde_json::Value::Object(_) => vec![parsed],
+        serde_json::Value::Array(items) => items,
+        _ => return Vec::new(),
+    };
+
+    items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<RawWindowsPartitionMeta>(item).ok())
+        .collect()
+}
+
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+fn merge_windows_partition_metadata(
+    info: &mut PartitionTableInfo,
+    meta: &[RawWindowsPartitionMeta],
+) {
+    if meta.is_empty() || info.partitions.is_empty() {
+        return;
+    }
+
+    let sec_u64 = u64::from(info.sector_size);
+    for entry in &mut info.partitions {
+        let entry_offset = entry.start_lba.saturating_mul(sec_u64);
+        let matched = meta
+            .iter()
+            .find(|m| m.offset.is_some_and(|off| off > 0 && off == entry_offset))
+            .or_else(|| meta.iter().find(|m| m.partition_number == entry.index));
+
+        let Some(m) = matched else {
+            continue;
+        };
+
+        entry.drive_letter = m
+            .drive_letter
+            .as_deref()
+            .and_then(|s| s.trim().chars().find(|c| c.is_ascii_alphabetic()))
+            .map(|c| c.to_ascii_uppercase().to_string());
+        entry.filesystem = m
+            .file_system
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let (Some(sz), Some(rem)) = (m.size, m.size_remaining) {
+            entry.used_bytes = Some(sz.saturating_sub(rem));
+            entry.free_bytes = Some(rem);
+        }
+        if let Some(hidden) = m.is_hidden {
+            entry.is_hidden = hidden;
+        }
+        if entry.name.trim().is_empty()
+            && let Some(lbl) = m
+                .file_system_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            entry.name = lbl.to_string();
+        }
+    }
+}
+
+/// Enriches inspected partition entries with OS-level filesystem, usage, drive letter, and hidden state.
+///
+/// Falls back silently to the raw MBR/GPT metadata if OS inspection returns nothing or fails.
+pub fn enrich_partition_table_with_os(device: &StorageDevice, info: &mut PartitionTableInfo) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let Ok(disk_number) = parse_windows_disk_number(&device.id) else {
+            return;
+        };
+
+        let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$parts = @(Get-Partition -DiskNumber ([uint32]$env:SDT_DISK_NUMBER) -ErrorAction SilentlyContinue)
+if ($parts.Count -eq 0) { exit 0 }
+$parts | ForEach-Object {
+  $p = $_
+  $vol = $p | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1
+  $dl = $null
+  if ($p.DriveLetter -and [int][char]$p.DriveLetter -ge 65) {
+    $dl = ([string]$p.DriveLetter).ToUpperInvariant()
+  } elseif ($vol -and $vol.DriveLetter -and [int][char]$vol.DriveLetter -ge 65) {
+    $dl = ([string]$vol.DriveLetter).ToUpperInvariant()
+  }
+  $sz = if ($vol -and $null -ne $vol.Size) { [uint64]$vol.Size } else { $null }
+  $rem = if ($vol -and $null -ne $vol.SizeRemaining) { [uint64]$vol.SizeRemaining } else { $null }
+  [PSCustomObject]@{
+    PartitionNumber = [uint32]$p.PartitionNumber
+    Offset = [uint64]$p.Offset
+    DriveLetter = $dl
+    FileSystem = if ($vol -and $vol.FileSystem) { [string]$vol.FileSystem } else { $null }
+    FileSystemLabel = if ($vol -and $vol.FileSystemLabel) { [string]$vol.FileSystemLabel } else { $null }
+    Size = $sz
+    SizeRemaining = $rem
+    IsHidden = [bool]$p.IsHidden
+  }
+} | ConvertTo-Json -Depth 2
+"#;
+
+        let Ok(output) = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("SDT_DISK_NUMBER", disk_number.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return;
+        };
+
+        if !output.status.success() {
+            return;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let meta = parse_windows_partition_metadata_json(&stdout);
+        merge_windows_partition_metadata(info, &meta);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (device, info);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +976,14 @@ mod tests {
             scheme: PartitionScheme::Gpt,
             sector_size: 512,
             total_bytes: 1_048_576,
+            unallocated_bytes: 524_288,
+            smart_suggestions: vec![SmartSpaceSuggestion {
+                partition_index: 1,
+                current_bytes: 524_288,
+                suggested_bytes: 1_048_576,
+                reclaimable_bytes: 524_288,
+                reason: "Reclaimable gap".into(),
+            }],
             partitions: vec![PartitionEntry {
                 index: 1,
                 name: "Data".into(),
@@ -720,6 +992,12 @@ mod tests {
                 size_bytes: 524_288,
                 is_aligned_4k: true,
                 is_aligned_1m: true,
+                drive_letter: Some("E".into()),
+                filesystem: Some("NTFS".into()),
+                used_bytes: Some(100_000),
+                free_bytes: Some(424_288),
+                is_hidden: false,
+                bitlocker_status: None,
             }],
         };
 
@@ -728,10 +1006,122 @@ mod tests {
         assert_eq!(val["scheme"], "gpt");
         assert_eq!(val["sectorSize"], 512);
         assert_eq!(val["totalBytes"], 1_048_576);
+        assert_eq!(val["unallocatedBytes"], 524_288);
+        assert_eq!(val["smartSuggestions"][0]["partitionIndex"], 1);
+        assert_eq!(val["smartSuggestions"][0]["currentBytes"], 524_288);
+        assert_eq!(val["smartSuggestions"][0]["suggestedBytes"], 1_048_576);
+        assert_eq!(val["smartSuggestions"][0]["reclaimableBytes"], 524_288);
         assert_eq!(val["partitions"][0]["typeLabel"], "Microsoft Basic Data");
         assert_eq!(val["partitions"][0]["startLba"], 2048);
         assert_eq!(val["partitions"][0]["sizeBytes"], 524_288);
         assert_eq!(val["partitions"][0]["isAligned4k"], true);
         assert_eq!(val["partitions"][0]["isAligned1m"], true);
+        assert_eq!(val["partitions"][0]["driveLetter"], "E");
+        assert_eq!(val["partitions"][0]["filesystem"], "NTFS");
+        assert_eq!(val["partitions"][0]["usedBytes"], 100_000);
+        assert_eq!(val["partitions"][0]["freeBytes"], 424_288);
+        assert_eq!(val["partitions"][0]["isHidden"], false);
+        assert!(val["partitions"][0]["bitlockerStatus"].is_null());
+    }
+
+    fn make_entry(index: u32, start_lba: u64, size_bytes: u64) -> PartitionEntry {
+        PartitionEntry {
+            index,
+            name: format!("Part {index}"),
+            type_label: "Microsoft Basic Data".into(),
+            start_lba,
+            size_bytes,
+            is_aligned_4k: true,
+            is_aligned_1m: true,
+            drive_letter: None,
+            filesystem: None,
+            used_bytes: None,
+            free_bytes: None,
+            is_hidden: false,
+            bitlocker_status: None,
+        }
+    }
+
+    #[test]
+    fn compute_smart_space_plan_detects_reclaimable_gaps_and_ignores_tiny_gaps() {
+        const MIB: u64 = 1024 * 1024;
+        let total_bytes = 200 * MIB;
+        let sector_size = 512u32;
+
+        // Partition 1: starts at 1 MiB (LBA 2048), size 40 MiB -> ends at 41 MiB.
+        // Partition 2: starts at 80 MiB (LBA 163840), size 110 MiB -> ends at 190 MiB.
+        // Gap after Part 1 = 39 MiB (>= 16 MiB) -> suggested!
+        // Gap after Part 2 = 10 MiB (< 16 MiB) -> ignored!
+        let partitions = vec![
+            make_entry(1, 2048, 40 * MIB),
+            make_entry(2, (80 * MIB) / 512, 110 * MIB),
+        ];
+
+        let plan = compute_smart_space_plan(total_bytes, sector_size, &partitions);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].partition_index, 1);
+        assert_eq!(plan[0].current_bytes, 40 * MIB);
+        assert_eq!(plan[0].reclaimable_bytes, 39 * MIB);
+        assert_eq!(plan[0].suggested_bytes, 79 * MIB);
+        assert!(plan[0].reason.contains("39 MiB"));
+    }
+
+    #[test]
+    fn merges_windows_powershell_partition_metadata_gracefully() {
+        let mut info = PartitionTableInfo {
+            device_id: r"\\.\PhysicalDrive2".into(),
+            scheme: PartitionScheme::Gpt,
+            sector_size: 512,
+            total_bytes: 128 * 1024 * 1024,
+            unallocated_bytes: 0,
+            smart_suggestions: Vec::new(),
+            partitions: vec![
+                make_entry(1, 2048, 64 * 1024 * 1024),
+                make_entry(2, 133_120, 32 * 1024 * 1024),
+            ],
+        };
+
+        let json = r#"[
+            {
+                "PartitionNumber": 1,
+                "Offset": 1048576,
+                "DriveLetter": "e",
+                "FileSystem": "NTFS",
+                "FileSystemLabel": "DATA",
+                "Size": 67108864,
+                "SizeRemaining": 47108864,
+                "IsHidden": false
+            },
+            {
+                "PartitionNumber": 2,
+                "Offset": 68157440,
+                "DriveLetter": null,
+                "FileSystem": "FAT32",
+                "FileSystemLabel": "ESP",
+                "Size": 33554432,
+                "SizeRemaining": 13554432,
+                "IsHidden": true
+            }
+        ]"#;
+
+        let meta = parse_windows_partition_metadata_json(json);
+        merge_windows_partition_metadata(&mut info, &meta);
+
+        assert_eq!(info.partitions[0].drive_letter.as_deref(), Some("E"));
+        assert_eq!(info.partitions[0].filesystem.as_deref(), Some("NTFS"));
+        assert_eq!(info.partitions[0].used_bytes, Some(20_000_000));
+        assert_eq!(info.partitions[0].free_bytes, Some(47_108_864));
+        assert!(!info.partitions[0].is_hidden);
+
+        assert_eq!(info.partitions[1].drive_letter, None);
+        assert_eq!(info.partitions[1].filesystem.as_deref(), Some("FAT32"));
+        assert_eq!(info.partitions[1].used_bytes, Some(20_000_000));
+        assert_eq!(info.partitions[1].free_bytes, Some(13_554_432));
+        assert!(info.partitions[1].is_hidden);
+
+        // Empty / malformed PowerShell output leaves entries intact.
+        assert!(parse_windows_partition_metadata_json("").is_empty());
+        assert!(parse_windows_partition_metadata_json("null").is_empty());
+        assert!(parse_windows_partition_metadata_json("{bad").is_empty());
     }
 }

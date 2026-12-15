@@ -528,6 +528,7 @@ function App() {
         {activeTool === "partition" && (
           <PartitionPanel
             selectedDevice={selectedDevice}
+            devices={devices}
             isTargetArmed={isTargetArmed}
             onRunningChange={setIsOperationRunning}
             onOperationComplete={() => void refreshDevices()}
