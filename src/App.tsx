@@ -9,6 +9,7 @@ import { RecoveryPanel } from "./components/RecoveryPanel";
 import { WipePanel } from "./components/WipePanel";
 import { BootablePanel } from "./components/BootablePanel";
 import { HealthPanel } from "./components/HealthPanel";
+import { UpdateChecker } from "./components/UpdateChecker";
 import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
 
@@ -227,6 +228,7 @@ function App() {
             </button>
           ))}
         </nav>
+        <UpdateChecker disabled={isOperationRunning} />
       </aside>
 
       <main className="main">

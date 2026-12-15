@@ -706,8 +706,13 @@ fn cancel_bootable_operation(state: tauri::State<'_, BootableCancelState>) -> bo
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    builder
         .manage(VerifyCancelState(Arc::new(AtomicBool::new(false))))
         .manage(BenchmarkCancelState(Arc::new(AtomicBool::new(false))))
         .manage(ImageCancelState(Arc::new(AtomicBool::new(false))))

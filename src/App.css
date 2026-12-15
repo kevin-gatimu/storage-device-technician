@@ -2289,3 +2289,36 @@
     grid-template-columns: repeat(8, minmax(0, 1fr));
   }
 }
+
+/* Sidebar Updater */
+.updater-box {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid #21262d;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.updater-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.updater-btn {
+  padding: 5px 9px;
+  font-size: 11px;
+}
+
+.updater-msg {
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.updater-msg-error {
+  color: #ffa198;
+}
