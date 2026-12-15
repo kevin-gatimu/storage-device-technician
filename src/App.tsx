@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { VerifyPanel } from "./components/VerifyPanel";
+import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
 
 interface PlatformCapabilities {
@@ -10,7 +12,7 @@ interface PlatformCapabilities {
   features: string[];
 }
 
-interface StorageDevice {
+export interface StorageDevice {
   id: string;
   name: string;
   busType: string;
@@ -81,24 +83,6 @@ const TOOL_MODULES: readonly ToolModule[] = [
   },
 ];
 
-const CAPACITY_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1000 && unitIndex < CAPACITY_UNITS.length - 1) {
-    value /= 1000;
-    unitIndex += 1;
-  }
-  if (unitIndex === 0) {
-    return `${Math.round(value)} B`;
-  }
-  return `${value.toFixed(1)} ${CAPACITY_UNITS[unitIndex]}`;
-}
-
 function formatSectorSize(sectorSize: number): string {
   if (!Number.isFinite(sectorSize) || sectorSize <= 0) {
     return "Unknown";
@@ -110,16 +94,6 @@ function formatMountPoints(mountPoints: string[]): string {
   return mountPoints.length > 0 ? mountPoints.join(", ") : "Unmounted";
 }
 
-function formatErrorMessage(err: unknown): string {
-  if (err instanceof Error && err.message.trim().length > 0) {
-    return err.message;
-  }
-  if (typeof err === "string" && err.trim().length > 0) {
-    return err;
-  }
-  return "Unable to enumerate connected storage devices.";
-}
-
 function App() {
   const [caps, setCaps] = useState<PlatformCapabilities | null>(null);
   const [devices, setDevices] = useState<StorageDevice[]>([]);
@@ -128,6 +102,7 @@ function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [activeTool, setActiveTool] = useState<string>(TOOL_MODULES[0].id);
   const [targetArmed, setTargetArmed] = useState<boolean>(false);
+  const [isOperationRunning, setIsOperationRunning] = useState<boolean>(false);
 
   const deviceRequestSeq = useRef(0);
 
@@ -152,7 +127,12 @@ function App() {
       setDevices([]);
       setSelectedDeviceId(null);
       setTargetArmed(false);
-      setDevicesError(formatErrorMessage(err));
+      setDevicesError(
+        formatErrorMessage(
+          err,
+          "Unable to enumerate connected storage devices.",
+        ),
+      );
     } finally {
       if (requestId === deviceRequestSeq.current) {
         setLoadingDevices(false);
@@ -181,18 +161,26 @@ function App() {
     targetArmed;
 
   const handleSelectTool = (toolId: string) => {
+    if (isOperationRunning) {
+      return;
+    }
     setActiveTool(toolId);
     setTargetArmed(false);
   };
 
   const handleSelectDevice = (device: StorageDevice) => {
+    if (isOperationRunning) {
+      return;
+    }
     setSelectedDeviceId(device.id);
     setTargetArmed(false);
   };
 
   const handleToggleArm = () => {
-    if (!selectedDevice || selectedDevice.isSystemDisk) {
-      setTargetArmed(false);
+    if (isOperationRunning || !selectedDevice || selectedDevice.isSystemDisk) {
+      if (!isOperationRunning) {
+        setTargetArmed(false);
+      }
       return;
     }
     setTargetArmed((prev) => !prev);
@@ -216,6 +204,7 @@ function App() {
               key={mod.id}
               type="button"
               className={mod.id === activeTool ? "nav-item active" : "nav-item"}
+              disabled={isOperationRunning && mod.id !== activeTool}
               onClick={() => handleSelectTool(mod.id)}
             >
               {mod.name}
@@ -247,7 +236,7 @@ function App() {
               type="button"
               className="btn-secondary"
               onClick={() => void refreshDevices()}
-              disabled={loadingDevices}
+              disabled={loadingDevices || isOperationRunning}
             >
               {loadingDevices ? "Refreshing..." : "Refresh"}
             </button>
@@ -305,6 +294,7 @@ function App() {
                       type="button"
                       className={rowClasses}
                       aria-pressed={isSelected}
+                      disabled={isOperationRunning}
                       onClick={() => handleSelectDevice(dev)}
                     >
                       <div className="device-card-top">
@@ -482,6 +472,7 @@ function App() {
                   <button
                     type="button"
                     className={isTargetArmed ? "btn-armed" : "btn-secondary"}
+                    disabled={isOperationRunning}
                     onClick={handleToggleArm}
                   >
                     {isTargetArmed ? "Disarm Target" : "Arm Target"}
@@ -491,6 +482,14 @@ function App() {
             </div>
           )}
         </section>
+
+        {activeTool === "verify" && (
+          <VerifyPanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            onRunningChange={setIsOperationRunning}
+          />
+        )}
 
         {caps && (
           <section className="panel">
