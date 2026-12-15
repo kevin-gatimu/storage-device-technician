@@ -396,18 +396,26 @@ export function VerifyPanel({
               <dt>Processed / Total</dt>
               <dd className="tabular-nums">
                 {formatBytes(
-                  progress?.processedBytes ?? (report ? report.reportedBytes : 0),
+                  report && !isRunning
+                    ? report.reportedBytes
+                    : (progress?.processedBytes ?? 0),
                 )}{" "}
                 /{" "}
                 {formatBytes(
-                  progress?.totalBytes ?? (report ? report.reportedBytes : 0),
+                  report && !isRunning
+                    ? report.reportedBytes
+                    : (progress?.totalBytes ?? 0),
                 )}
               </dd>
             </div>
             <div className="summary-item">
               <dt>Live Throughput</dt>
               <dd className="tabular-nums">
-                {(progress?.throughputMbPerSec ?? 0).toFixed(1)} MB/s
+                {(report && !isRunning
+                  ? Math.max(report.avgReadMbPerSec, report.avgWriteMbPerSec)
+                  : (progress?.throughputMbPerSec ?? 0)
+                ).toFixed(1)}{" "}
+                MB/s
               </dd>
             </div>
             <div className="summary-item">
