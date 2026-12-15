@@ -45,6 +45,7 @@ pub enum VerifyPhase {
 #[serde(rename_all = "camelCase")]
 pub enum SectorHealth {
     Untested,
+    Written,
     Healthy,
     Slow,
     Corrupted,
@@ -639,16 +640,19 @@ fn run_full_surface<D: BlockDevice, F: FnMut(VerifyProgressEvent)>(
             &write_buf.as_slice()[..len],
             &mut io_stats,
         )?;
-        if dt > SLOW_CHUNK_THRESHOLD {
+        let write_health = if dt > SLOW_CHUNK_THRESHOLD {
             slow_blocks += 1;
-            update_heatmap_range(
-                &mut heatmap,
-                total_sectors,
-                start_lba,
-                start_lba + sectors_in_chunk,
-                SectorHealth::Slow,
-            );
-        }
+            SectorHealth::Slow
+        } else {
+            SectorHealth::Written
+        };
+        update_heatmap_range(
+            &mut heatmap,
+            total_sectors,
+            start_lba,
+            start_lba + sectors_in_chunk,
+            write_health,
+        );
 
         offset += len as u64;
         let percent = (offset as f64 / addressable_bytes as f64) * 50.0;
@@ -1076,10 +1080,11 @@ fn format_summary(
 fn health_rank(h: SectorHealth) -> u8 {
     match h {
         SectorHealth::Untested => 0,
-        SectorHealth::Healthy => 1,
-        SectorHealth::Slow => 2,
-        SectorHealth::Corrupted => 3,
-        SectorHealth::Wraparound => 4,
+        SectorHealth::Written => 1,
+        SectorHealth::Healthy => 2,
+        SectorHealth::Slow => 3,
+        SectorHealth::Corrupted => 4,
+        SectorHealth::Wraparound => 5,
     }
 }
 

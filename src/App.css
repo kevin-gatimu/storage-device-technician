@@ -2429,3 +2429,8 @@
 .tool-slot.tool-slot-hidden {
   display: none;
 }
+
+.heatmap-cell-written {
+  background: #388bfd;
+  border-color: #58a6ff;
+}

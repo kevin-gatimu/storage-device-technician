@@ -18,6 +18,7 @@ export type VerifyPhase =
 
 export type SectorHealth =
   | "untested"
+  | "written"
   | "healthy"
   | "slow"
   | "corrupted"
@@ -76,6 +77,7 @@ const SECTOR_HEALTH_META: Record<
   { label: string; className: string }
 > = {
   untested: { label: "Untested", className: "heatmap-cell-untested" },
+  written: { label: "Written", className: "heatmap-cell-written" },
   healthy: { label: "Healthy", className: "heatmap-cell-healthy" },
   slow: { label: "Slow", className: "heatmap-cell-slow" },
   corrupted: { label: "Corrupted", className: "heatmap-cell-corrupted" },
@@ -84,6 +86,7 @@ const SECTOR_HEALTH_META: Record<
 
 const LEGEND_ORDER: readonly SectorHealth[] = [
   "untested",
+  "written",
   "healthy",
   "slow",
   "corrupted",
