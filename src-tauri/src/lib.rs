@@ -8,6 +8,11 @@ use std::sync::{
 use storage::{
     PlatformCapabilities, StorageDevice,
     benchmark::{BenchmarkConfig, BenchmarkProgressEvent, BenchmarkReport, run_benchmark},
+    format::{FormatRequest, OperationResult, format_device, validate_format_request},
+    partition::{
+        PartitionScheme, PartitionTableInfo, initialize_device_partition_table,
+        inspect_block_device,
+    },
     verify::{OsBlockDevice, VerifyMode, VerifyProgressEvent, VerifyReport, run_verify},
 };
 
@@ -88,6 +93,47 @@ fn cancel_benchmark_operation(state: tauri::State<'_, BenchmarkCancelState>) -> 
     true
 }
 
+#[tauri::command]
+async fn inspect_partition_table(device: StorageDevice) -> Result<PartitionTableInfo, String> {
+    let device_id = device.id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open_read_only(&device)?;
+        inspect_block_device(&device_id, &mut block_dev)
+    })
+    .await
+    .map_err(|err| format!("Partition inspection task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn initialize_partition_table(
+    device: StorageDevice,
+    scheme: PartitionScheme,
+) -> Result<OperationResult, String> {
+    storage::assert_destructive_allowed(&device)?;
+    if scheme == PartitionScheme::Raw {
+        return Err(
+            "Cannot initialize a partition table as 'raw'; choose 'gpt' or 'mbr'".to_string(),
+        );
+    }
+
+    tauri::async_runtime::spawn_blocking(move || initialize_device_partition_table(&device, scheme))
+        .await
+        .map_err(|err| format!("Partition initialization task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn format_storage_device(
+    device: StorageDevice,
+    request: FormatRequest,
+) -> Result<OperationResult, String> {
+    storage::assert_destructive_allowed(&device)?;
+    validate_format_request(&device, &request)?;
+
+    tauri::async_runtime::spawn_blocking(move || format_device(&device, &request))
+        .await
+        .map_err(|err| format!("Format worker task failed: {err}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -100,7 +146,10 @@ pub fn run() {
             start_verify_device,
             cancel_verify_operation,
             start_speed_benchmark,
-            cancel_benchmark_operation
+            cancel_benchmark_operation,
+            inspect_partition_table,
+            initialize_partition_table,
+            format_storage_device
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,6 +1,9 @@
 pub mod benchmark;
 pub mod discovery;
+pub mod format;
+pub mod partition;
 pub mod verify;
+pub mod wsl;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +15,8 @@ pub struct PlatformCapabilities {
     pub arch: &'static str,
     pub raw_io_backend: &'static str,
     pub requires_elevation_for_raw_write: bool,
+    pub wsl2_available: bool,
+    pub supported_filesystems: Vec<String>,
     pub features: Vec<&'static str>,
 }
 
@@ -50,11 +55,16 @@ pub fn platform_capabilities() -> PlatformCapabilities {
         "Linux /dev/sd* /dev/nvme* + O_DIRECT + lsblk/wipefs"
     };
 
+    let wsl_caps = wsl::detect_wsl_capabilities();
+    let supported_filesystems = build_supported_filesystems(&wsl_caps);
+
     PlatformCapabilities {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         raw_io_backend,
         requires_elevation_for_raw_write: true,
+        wsl2_available: cfg!(target_os = "windows") && wsl_caps.available,
+        supported_filesystems,
         features: vec![
             "fake-capacity-verify",
             "read-write-benchmark",
@@ -66,6 +76,31 @@ pub fn platform_capabilities() -> PlatformCapabilities {
             "reversible-soft-clean",
             "smart-health",
         ],
+    }
+}
+
+fn build_supported_filesystems(wsl_caps: &wsl::WslCapabilities) -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        let mut filesystems = vec!["fat32".to_string(), "exfat".to_string(), "ntfs".to_string()];
+        if wsl_caps.available {
+            for fs in &wsl_caps.linux_filesystems {
+                if !filesystems.iter().any(|existing| existing == fs) {
+                    filesystems.push(fs.clone());
+                }
+            }
+        }
+        filesystems
+    } else if cfg!(target_os = "macos") {
+        vec!["fat32".to_string(), "exfat".to_string()]
+    } else {
+        vec![
+            "fat32".to_string(),
+            "exfat".to_string(),
+            "ntfs".to_string(),
+            "ext4".to_string(),
+            "btrfs".to_string(),
+            "xfs".to_string(),
+        ]
     }
 }
 
@@ -102,5 +137,29 @@ mod tests {
             mount_points: vec!["E:\\".into()],
         };
         assert!(assert_destructive_allowed(&usb).is_ok());
+    }
+
+    #[test]
+    fn platform_capabilities_serializes_wsl2_and_filesystems_camel_case() {
+        let caps = PlatformCapabilities {
+            os: "windows",
+            arch: "x86_64",
+            raw_io_backend: "Win32",
+            requires_elevation_for_raw_write: true,
+            wsl2_available: true,
+            supported_filesystems: vec![
+                "fat32".into(),
+                "exfat".into(),
+                "ntfs".into(),
+                "ext4".into(),
+            ],
+            features: vec!["format-volume"],
+        };
+        let json = serde_json::to_value(&caps).unwrap();
+        assert_eq!(json["wsl2Available"], true);
+        assert_eq!(
+            json["supportedFilesystems"],
+            serde_json::json!(["fat32", "exfat", "ntfs", "ext4"])
+        );
     }
 }

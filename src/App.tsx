@@ -2,15 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { VerifyPanel } from "./components/VerifyPanel";
 import { BenchmarkPanel } from "./components/BenchmarkPanel";
+import { FormatPanel } from "./components/FormatPanel";
+import { PartitionPanel } from "./components/PartitionPanel";
 import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
 
-interface PlatformCapabilities {
+export interface PlatformCapabilities {
   os: string;
   arch: string;
   rawIoBackend: string;
   requiresElevationForRawWrite: boolean;
   features: string[];
+  wsl2Available: boolean;
+  supportedFilesystems: string[];
 }
 
 export interface StorageDevice {
@@ -500,9 +504,40 @@ function App() {
           />
         )}
 
+        {activeTool === "format" && (
+          <FormatPanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            caps={caps}
+            onRunningChange={setIsOperationRunning}
+            onOperationComplete={() => void refreshDevices()}
+          />
+        )}
+
+        {activeTool === "partition" && (
+          <PartitionPanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            onRunningChange={setIsOperationRunning}
+            onOperationComplete={() => void refreshDevices()}
+          />
+        )}
+
         {caps && (
-          <section className="panel">
-            <h3>Runtime Backend</h3>
+          <section className="panel" aria-label="Runtime Backend">
+            <div className="panel-header">
+              <h3>Runtime Backend</h3>
+              {caps.os === "windows" && (
+                <span
+                  className={`badge ${
+                    caps.wsl2Available ? "badge-wsl-available" : "badge-neutral"
+                  }`}
+                >
+                  WSL 2 Linux FS Bridge:{" "}
+                  {caps.wsl2Available ? "Available" : "Not detected"}
+                </span>
+              )}
+            </div>
             <p className="mono">{caps.rawIoBackend}</p>
           </section>
         )}
