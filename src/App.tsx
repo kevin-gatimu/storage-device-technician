@@ -4,6 +4,8 @@ import { VerifyPanel } from "./components/VerifyPanel";
 import { BenchmarkPanel } from "./components/BenchmarkPanel";
 import { FormatPanel } from "./components/FormatPanel";
 import { PartitionPanel } from "./components/PartitionPanel";
+import { BackupPanel } from "./components/BackupPanel";
+import { WipePanel } from "./components/WipePanel";
 import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
 
@@ -516,6 +518,24 @@ function App() {
 
         {activeTool === "partition" && (
           <PartitionPanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            onRunningChange={setIsOperationRunning}
+            onOperationComplete={() => void refreshDevices()}
+          />
+        )}
+
+        {activeTool === "backup" && (
+          <BackupPanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            onRunningChange={setIsOperationRunning}
+            onOperationComplete={() => void refreshDevices()}
+          />
+        )}
+
+        {activeTool === "wipe" && (
+          <WipePanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
             onRunningChange={setIsOperationRunning}

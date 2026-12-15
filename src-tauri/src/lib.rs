@@ -1,5 +1,6 @@
 pub mod storage;
 
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -9,15 +10,19 @@ use storage::{
     PlatformCapabilities, StorageDevice,
     benchmark::{BenchmarkConfig, BenchmarkProgressEvent, BenchmarkReport, run_benchmark},
     format::{FormatRequest, OperationResult, format_device, validate_format_request},
+    imaging::{ImageProgressEvent, ImageReport, path_is_on_device_mounts, run_backup, run_restore},
     partition::{
         PartitionScheme, PartitionTableInfo, initialize_device_partition_table,
         inspect_block_device,
     },
     verify::{OsBlockDevice, VerifyMode, VerifyProgressEvent, VerifyReport, run_verify},
+    wipe::{WipeMode, WipeProgressEvent, WipeReport, run_restore_soft_clean, run_wipe},
 };
 
 struct VerifyCancelState(Arc<AtomicBool>);
 struct BenchmarkCancelState(Arc<AtomicBool>);
+struct ImageCancelState(Arc<AtomicBool>);
+struct WipeCancelState(Arc<AtomicBool>);
 
 #[tauri::command]
 fn get_platform_capabilities() -> PlatformCapabilities {
@@ -134,12 +139,156 @@ async fn format_storage_device(
         .map_err(|err| format!("Format worker task failed: {err}"))?
 }
 
+#[tauri::command]
+async fn start_disk_backup(
+    device: StorageDevice,
+    output_path: String,
+    verify_checksum: bool,
+    on_event: tauri::ipc::Channel<ImageProgressEvent>,
+    state: tauri::State<'_, ImageCancelState>,
+) -> Result<ImageReport, String> {
+    if output_path.trim().is_empty() {
+        return Err("Backup output path cannot be empty".to_string());
+    }
+    if path_is_on_device_mounts(&output_path, &device.mount_points) {
+        return Err(format!(
+            "Refusing backup: output path '{output_path}' is located on source device '{}'",
+            device.id
+        ));
+    }
+
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open_read_only(&device)?;
+        run_backup(
+            &device,
+            &mut block_dev,
+            Path::new(&output_path),
+            verify_checksum,
+            &cancel,
+            |evt| {
+                if let Err(err) = on_event.send(evt) {
+                    eprintln!("Backup progress channel closed: {err}");
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("Backup worker task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn start_disk_restore(
+    device: StorageDevice,
+    input_path: String,
+    expected_sha256: Option<String>,
+    on_event: tauri::ipc::Channel<ImageProgressEvent>,
+    state: tauri::State<'_, ImageCancelState>,
+) -> Result<ImageReport, String> {
+    storage::assert_destructive_allowed(&device)?;
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open(&device)?;
+        run_restore(
+            &device,
+            &mut block_dev,
+            Path::new(&input_path),
+            expected_sha256.as_deref(),
+            &cancel,
+            |evt| {
+                if let Err(err) = on_event.send(evt) {
+                    eprintln!("Restore progress channel closed: {err}");
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("Restore worker task failed: {err}"))?
+}
+
+#[tauri::command]
+fn cancel_image_operation(state: tauri::State<'_, ImageCancelState>) -> bool {
+    state.0.store(true, Ordering::SeqCst);
+    true
+}
+
+#[tauri::command]
+async fn start_wipe_device(
+    device: StorageDevice,
+    mode: WipeMode,
+    backup_path: Option<String>,
+    on_event: tauri::ipc::Channel<WipeProgressEvent>,
+    state: tauri::State<'_, WipeCancelState>,
+) -> Result<WipeReport, String> {
+    storage::assert_destructive_allowed(&device)?;
+    if mode == WipeMode::SoftClean {
+        let trimmed = backup_path.as_deref().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            return Err("Soft-clean requires a backup file path".to_string());
+        }
+        if path_is_on_device_mounts(trimmed, &device.mount_points) {
+            return Err(format!(
+                "Refusing soft-clean: backup path '{trimmed}' is located on target device '{}'",
+                device.id
+            ));
+        }
+    }
+
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open(&device)?;
+        run_wipe(
+            &device,
+            &mut block_dev,
+            mode,
+            backup_path.as_deref().map(Path::new),
+            &cancel,
+            |evt| {
+                if let Err(err) = on_event.send(evt) {
+                    eprintln!("Wipe progress channel closed: {err}");
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("Wipe worker task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn restore_soft_clean(
+    device: StorageDevice,
+    backup_path: String,
+) -> Result<WipeReport, String> {
+    storage::assert_destructive_allowed(&device)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open(&device)?;
+        run_restore_soft_clean(&device, &mut block_dev, Path::new(&backup_path))
+    })
+    .await
+    .map_err(|err| format!("Soft-clean restore task failed: {err}"))?
+}
+
+#[tauri::command]
+fn cancel_wipe_operation(state: tauri::State<'_, WipeCancelState>) -> bool {
+    state.0.store(true, Ordering::SeqCst);
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(VerifyCancelState(Arc::new(AtomicBool::new(false))))
         .manage(BenchmarkCancelState(Arc::new(AtomicBool::new(false))))
+        .manage(ImageCancelState(Arc::new(AtomicBool::new(false))))
+        .manage(WipeCancelState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,
             list_storage_devices,
@@ -149,7 +298,13 @@ pub fn run() {
             cancel_benchmark_operation,
             inspect_partition_table,
             initialize_partition_table,
-            format_storage_device
+            format_storage_device,
+            start_disk_backup,
+            start_disk_restore,
+            cancel_image_operation,
+            start_wipe_device,
+            restore_soft_clean,
+            cancel_wipe_operation
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

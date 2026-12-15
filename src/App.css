@@ -1342,6 +1342,105 @@
   flex-wrap: wrap;
 }
 
+.mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.mode-tab {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid #21262d;
+  background: #0d1117;
+  color: #e6edf3;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.mode-tab:hover:not(:disabled) {
+  border-color: #388bfd80;
+  background: #11161d;
+}
+
+.mode-tab:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 2px;
+}
+
+.mode-tab.active {
+  border-color: #388bfd;
+  background: #1f6feb1a;
+}
+
+.mode-tab.mode-tab-destructive.active {
+  border-color: #f85149;
+  background: #da36331a;
+}
+
+.mode-tab:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.mode-tab strong {
+  font-size: 13.5px;
+  color: #f0f6fc;
+}
+
+.phase-badge-reading,
+.phase-badge-backingUp {
+  background: #1f6feb26;
+  border-color: #388bfd66;
+  color: #79c0ff;
+}
+
+.phase-badge-wiping {
+  background: #da363326;
+  border-color: #f8514966;
+  color: #ffa198;
+}
+
+.phase-badge-restoring {
+  background: #d2992233;
+  border-color: #e3b34166;
+  color: #f2cc60;
+}
+
+.pill-reversible,
+.pill-irreversible {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pill-reversible {
+  background: #23863633;
+  border: 1px solid #2ea04366;
+  color: #7ee787;
+}
+
+.pill-irreversible {
+  background: #da363326;
+  border: 1px solid #f8514966;
+  color: #ffa198;
+}
+
+.hash-detail {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.mono-break {
+  word-break: break-all;
+}
+
 @media (max-width: 820px) {
   .shell {
     grid-template-columns: 1fr;
