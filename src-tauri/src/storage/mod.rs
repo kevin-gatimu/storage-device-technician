@@ -1,4 +1,5 @@
 pub mod benchmark;
+pub mod bootable;
 pub mod discovery;
 pub mod format;
 pub mod health;
@@ -79,6 +80,7 @@ pub fn platform_capabilities() -> PlatformCapabilities {
             "secure-wipe",
             "reversible-soft-clean",
             "smart-health",
+            "bootable-windows-disk",
         ],
     }
 }

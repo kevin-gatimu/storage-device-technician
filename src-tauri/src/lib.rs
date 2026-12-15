@@ -9,6 +9,11 @@ use std::sync::{
 use storage::{
     PlatformCapabilities, StorageDevice,
     benchmark::{BenchmarkConfig, BenchmarkProgressEvent, BenchmarkReport, run_benchmark},
+    bootable::{
+        BootableProgressEvent, BootableWindowsReport, BootableWindowsRequest, WindowsImageInfo,
+        inspect_windows_image as inspect_windows_image_info, run_create_bootable_windows_disk,
+        validate_bootable_request,
+    },
     format::{FormatRequest, OperationResult, format_device, validate_format_request},
     health::{DeviceHealthReport, inspect_device_health as inspect_storage_device_health},
     imaging::{
@@ -33,6 +38,7 @@ struct BenchmarkCancelState(Arc<AtomicBool>);
 struct ImageCancelState(Arc<AtomicBool>);
 struct RecoveryCancelState(Arc<AtomicBool>);
 struct WipeCancelState(Arc<AtomicBool>);
+struct BootableCancelState(Arc<AtomicBool>);
 
 #[tauri::command]
 fn get_platform_capabilities() -> PlatformCapabilities {
@@ -432,6 +438,42 @@ async fn inspect_device_health(device: StorageDevice) -> Result<DeviceHealthRepo
         .map_err(|err| format!("Device health inspection task failed: {err}"))?
 }
 
+#[tauri::command]
+async fn inspect_windows_image(image_path: String) -> Result<WindowsImageInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_windows_image_info(&image_path))
+        .await
+        .map_err(|err| format!("Windows image inspection task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn create_bootable_windows_disk(
+    device: StorageDevice,
+    request: BootableWindowsRequest,
+    on_event: tauri::ipc::Channel<BootableProgressEvent>,
+    state: tauri::State<'_, BootableCancelState>,
+) -> Result<BootableWindowsReport, String> {
+    storage::assert_destructive_allowed(&device)?;
+    validate_bootable_request(&device, &request)?;
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_create_bootable_windows_disk(&device, &request, &cancel, |evt| {
+            if let Err(err) = on_event.send(evt) {
+                eprintln!("Bootable progress channel closed: {err}");
+            }
+        })
+    })
+    .await
+    .map_err(|err| format!("Bootable Windows disk worker task failed: {err}"))?
+}
+
+#[tauri::command]
+fn cancel_bootable_operation(state: tauri::State<'_, BootableCancelState>) -> bool {
+    state.0.store(true, Ordering::SeqCst);
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -441,6 +483,7 @@ pub fn run() {
         .manage(ImageCancelState(Arc::new(AtomicBool::new(false))))
         .manage(RecoveryCancelState(Arc::new(AtomicBool::new(false))))
         .manage(WipeCancelState(Arc::new(AtomicBool::new(false))))
+        .manage(BootableCancelState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,
             list_storage_devices,
@@ -462,7 +505,10 @@ pub fn run() {
             scan_deleted_files,
             recover_carved_files,
             cancel_recovery_operation,
-            inspect_device_health
+            inspect_device_health,
+            inspect_windows_image,
+            create_bootable_windows_disk,
+            cancel_bootable_operation
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

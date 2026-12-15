@@ -7,6 +7,7 @@ import { PartitionPanel } from "./components/PartitionPanel";
 import { BackupPanel } from "./components/BackupPanel";
 import { RecoveryPanel } from "./components/RecoveryPanel";
 import { WipePanel } from "./components/WipePanel";
+import { BootablePanel } from "./components/BootablePanel";
 import { HealthPanel } from "./components/HealthPanel";
 import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
@@ -82,6 +83,12 @@ const TOOL_MODULES: readonly ToolModule[] = [
     id: "wipe",
     name: "Low-Level Wipe & Soft Clean",
     summary: "Irreversible NIST/zero/random wipe or reversible metadata clean.",
+    safetyMode: "destructive",
+  },
+  {
+    id: "bootable",
+    name: "Bootable Windows Disk",
+    summary: "Create Windows To Go (live OS) or Bootable Windows Installer on USB, SSD, or HDD.",
     safetyMode: "destructive",
   },
   {
@@ -545,6 +552,15 @@ function App() {
 
         {activeTool === "wipe" && (
           <WipePanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            onRunningChange={setIsOperationRunning}
+            onOperationComplete={() => void refreshDevices()}
+          />
+        )}
+
+        {activeTool === "bootable" && (
+          <BootablePanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
             onRunningChange={setIsOperationRunning}
