@@ -1,8 +1,10 @@
 pub mod benchmark;
 pub mod discovery;
 pub mod format;
+pub mod health;
 pub mod imaging;
 pub mod partition;
+pub mod recovery;
 pub mod verify;
 pub mod wipe;
 pub mod wsl;

@@ -10,10 +10,15 @@ use storage::{
     PlatformCapabilities, StorageDevice,
     benchmark::{BenchmarkConfig, BenchmarkProgressEvent, BenchmarkReport, run_benchmark},
     format::{FormatRequest, OperationResult, format_device, validate_format_request},
+    health::{DeviceHealthReport, inspect_device_health as inspect_storage_device_health},
     imaging::{ImageProgressEvent, ImageReport, path_is_on_device_mounts, run_backup, run_restore},
     partition::{
         PartitionScheme, PartitionTableInfo, initialize_device_partition_table,
         inspect_block_device,
+    },
+    recovery::{
+        RecoverableFile, RecoveryExtractReport, RecoveryProgressEvent, RecoveryScanReport,
+        extract_carved_files, scan_block_device,
     },
     verify::{OsBlockDevice, VerifyMode, VerifyProgressEvent, VerifyReport, run_verify},
     wipe::{WipeMode, WipeProgressEvent, WipeReport, run_restore_soft_clean, run_wipe},
@@ -22,6 +27,7 @@ use storage::{
 struct VerifyCancelState(Arc<AtomicBool>);
 struct BenchmarkCancelState(Arc<AtomicBool>);
 struct ImageCancelState(Arc<AtomicBool>);
+struct RecoveryCancelState(Arc<AtomicBool>);
 struct WipeCancelState(Arc<AtomicBool>);
 
 #[tauri::command]
@@ -281,6 +287,75 @@ fn cancel_wipe_operation(state: tauri::State<'_, WipeCancelState>) -> bool {
     true
 }
 
+#[tauri::command]
+async fn scan_deleted_files(
+    device: StorageDevice,
+    file_types: Vec<String>,
+    max_results: u32,
+    on_event: tauri::ipc::Channel<RecoveryProgressEvent>,
+    state: tauri::State<'_, RecoveryCancelState>,
+) -> Result<RecoveryScanReport, String> {
+    state.0.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&state.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open_read_only(&device)?;
+        scan_block_device(
+            &device,
+            &mut block_dev,
+            &file_types,
+            max_results,
+            &cancel,
+            |evt| {
+                if let Err(err) = on_event.send(evt) {
+                    eprintln!("Recovery scan progress channel closed: {err}");
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|err| format!("Recovery scan worker task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn recover_carved_files(
+    device: StorageDevice,
+    items: Vec<RecoverableFile>,
+    output_dir: String,
+) -> Result<RecoveryExtractReport, String> {
+    let trimmed = output_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Recovery output directory cannot be empty".to_string());
+    }
+    if path_is_on_device_mounts(trimmed, &device.mount_points) {
+        return Err(format!(
+            "Refusing recovery extraction: output directory '{trimmed}' is located on source device '{}'",
+            device.id
+        ));
+    }
+
+    let out_dir = output_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut block_dev = OsBlockDevice::open_read_only(&device)?;
+        extract_carved_files(&device, &mut block_dev, &items, Path::new(&out_dir))
+    })
+    .await
+    .map_err(|err| format!("Recovery extraction task failed: {err}"))?
+}
+
+#[tauri::command]
+fn cancel_recovery_operation(state: tauri::State<'_, RecoveryCancelState>) -> bool {
+    state.0.store(true, Ordering::SeqCst);
+    true
+}
+
+#[tauri::command]
+async fn inspect_device_health(device: StorageDevice) -> Result<DeviceHealthReport, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_storage_device_health(&device))
+        .await
+        .map_err(|err| format!("Device health inspection task failed: {err}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -288,6 +363,7 @@ pub fn run() {
         .manage(VerifyCancelState(Arc::new(AtomicBool::new(false))))
         .manage(BenchmarkCancelState(Arc::new(AtomicBool::new(false))))
         .manage(ImageCancelState(Arc::new(AtomicBool::new(false))))
+        .manage(RecoveryCancelState(Arc::new(AtomicBool::new(false))))
         .manage(WipeCancelState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,
@@ -304,7 +380,11 @@ pub fn run() {
             cancel_image_operation,
             start_wipe_device,
             restore_soft_clean,
-            cancel_wipe_operation
+            cancel_wipe_operation,
+            scan_deleted_files,
+            recover_carved_files,
+            cancel_recovery_operation,
+            inspect_device_health
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

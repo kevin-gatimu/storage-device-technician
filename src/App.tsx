@@ -5,7 +5,9 @@ import { BenchmarkPanel } from "./components/BenchmarkPanel";
 import { FormatPanel } from "./components/FormatPanel";
 import { PartitionPanel } from "./components/PartitionPanel";
 import { BackupPanel } from "./components/BackupPanel";
+import { RecoveryPanel } from "./components/RecoveryPanel";
 import { WipePanel } from "./components/WipePanel";
+import { HealthPanel } from "./components/HealthPanel";
 import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
 
@@ -534,6 +536,13 @@ function App() {
           />
         )}
 
+        {activeTool === "recovery" && (
+          <RecoveryPanel
+            selectedDevice={selectedDevice}
+            onRunningChange={setIsOperationRunning}
+          />
+        )}
+
         {activeTool === "wipe" && (
           <WipePanel
             selectedDevice={selectedDevice}
@@ -541,6 +550,10 @@ function App() {
             onRunningChange={setIsOperationRunning}
             onOperationComplete={() => void refreshDevices()}
           />
+        )}
+
+        {activeTool === "health" && (
+          <HealthPanel selectedDevice={selectedDevice} />
         )}
 
         {caps && (
