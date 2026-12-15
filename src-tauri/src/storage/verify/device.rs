@@ -122,9 +122,21 @@ pub(crate) fn validate_aligned_io(
 pub struct OsBlockDevice {
     id: String,
     file: std::fs::File,
+    #[cfg(target_os = "windows")]
+    _locked_volumes: Vec<std::fs::File>,
     size_bytes: u64,
     sector_size: u32,
     read_only: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for OsBlockDevice {
+    fn drop(&mut self) {
+        if !self.read_only {
+            // Ask Windows to refresh cached partition/volume geometry after raw writes.
+            let _ = send_windows_ioctl(&self.file, IOCTL_DISK_UPDATE_PROPERTIES);
+        }
+    }
 }
 
 fn validate_device_geometry(device: &StorageDevice) -> Result<u32, String> {
@@ -151,11 +163,15 @@ impl OsBlockDevice {
     pub fn open(device: &StorageDevice) -> Result<Self, String> {
         assert_destructive_allowed(device)?;
         let sector_size = validate_device_geometry(device)?;
+        #[cfg(target_os = "windows")]
+        let locked_volumes = lock_and_dismount_windows_volumes(device)?;
         let file = open_raw_device(&device.id, false)?;
 
         Ok(Self {
             id: device.id.clone(),
             file,
+            #[cfg(target_os = "windows")]
+            _locked_volumes: locked_volumes,
             size_bytes: device.reported_bytes,
             sector_size,
             read_only: false,
@@ -173,11 +189,182 @@ impl OsBlockDevice {
         Ok(Self {
             id: device.id.clone(),
             file,
+            #[cfg(target_os = "windows")]
+            _locked_volumes: Vec::new(),
             size_bytes: device.reported_bytes,
             sector_size,
             read_only: true,
         })
     }
+}
+
+/// Normalizes a Windows drive root (`E:\`) or volume GUID path (`\\?\Volume{...}\`)
+/// into the Win32 device path expected by `CreateFileW` for `FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME`.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(crate) fn normalize_windows_volume_device_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        return Some(format!(r"\\.\{letter}:"));
+    }
+
+    if trimmed.starts_with(r"\\?\Volume{") || trimmed.starts_with(r"\\.\") {
+        return Some(trimmed.to_string());
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+#[cfg(target_os = "windows")]
+const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+#[cfg(target_os = "windows")]
+const IOCTL_DISK_UPDATE_PROPERTIES: u32 = 0x0007_0140;
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn DeviceIoControl(
+        h_device: *mut std::ffi::c_void,
+        dw_io_control_code: u32,
+        lp_in_buffer: *const std::ffi::c_void,
+        n_in_buffer_size: u32,
+        lp_out_buffer: *mut std::ffi::c_void,
+        n_out_buffer_size: u32,
+        lp_bytes_returned: *mut u32,
+        lp_overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_ioctl(file: &std::fs::File, control_code: u32) -> Result<(), std::io::Error> {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `file.as_raw_handle()` is a valid open Win32 HANDLE for the duration of this call;
+    // input/output buffer pointers are null with zero sizes, `bytes_returned` is a valid aligned
+    // mutable `u32`, and `lp_overlapped` is null for synchronous I/O.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            control_code,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn discover_windows_disk_volume_paths(device: &StorageDevice) -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut paths: Vec<String> = Vec::new();
+    for mp in &device.mount_points {
+        if let Some(norm) = normalize_windows_volume_device_path(mp)
+            && !paths.iter().any(|p| p.eq_ignore_ascii_case(&norm))
+        {
+            paths.push(norm);
+        }
+    }
+
+    // Also query PowerShell for any unlettered Volume{GUID} extents on this PhysicalDrive.
+    if let Some(disk_num) = device
+        .id
+        .to_ascii_lowercase()
+        .strip_prefix(r"\\.\physicaldrive")
+        .and_then(|s| s.parse::<u32>().ok())
+        && let Ok(output) = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Partition -DiskNumber ([int]$env:SDT_DISK_NUM) -ErrorAction SilentlyContinue | ForEach-Object { if ($_.DriveLetter -and [int]$_.DriveLetter -ne 0) { \"$($_.DriveLetter):\\\" }; if ($_.AccessPaths) { $_.AccessPaths } }",
+            ])
+            .env("SDT_DISK_NUM", disk_num.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Some(norm) = normalize_windows_volume_device_path(line)
+                && !paths.iter().any(|p| p.eq_ignore_ascii_case(&norm))
+            {
+                paths.push(norm);
+            }
+        }
+    }
+
+    paths
+}
+
+#[cfg(target_os = "windows")]
+fn lock_and_dismount_windows_volumes(device: &StorageDevice) -> Result<Vec<std::fs::File>, String> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+    let volume_paths = discover_windows_disk_volume_paths(device);
+    let mut locked_handles = Vec::with_capacity(volume_paths.len());
+
+    for vol_path in volume_paths {
+        let Ok(handle) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&vol_path)
+        else {
+            continue;
+        };
+
+        // Retry FSCTL_LOCK_VOLUME briefly in case Explorer/AV holds a transient handle.
+        let mut locked = false;
+        for attempt in 0..3 {
+            if send_windows_ioctl(&handle, FSCTL_LOCK_VOLUME).is_ok() {
+                locked = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+
+        // FSCTL_DISMOUNT_VOLUME forces Windows to release filesystem ownership of the sectors
+        // so raw PhysicalDrive writes succeed (even if another process held a read handle).
+        if let Err(err) = send_windows_ioctl(&handle, FSCTL_DISMOUNT_VOLUME)
+            && !locked
+        {
+            return Err(format!(
+                "Failed to lock or dismount volume '{vol_path}' on '{}' before raw write: {err}. Close open Explorer windows or programs using this drive and retry.",
+                device.id
+            ));
+        }
+
+        locked_handles.push(handle);
+    }
+
+    Ok(locked_handles)
 }
 
 #[cfg(target_os = "windows")]
@@ -187,9 +374,12 @@ fn open_raw_device(path: &str, read_only: bool) -> Result<std::fs::File, String>
 
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 
     let mut opts = OpenOptions::new();
-    opts.read(true);
+    opts.read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     if read_only {
         opts.custom_flags(FILE_FLAG_NO_BUFFERING);
     } else {
@@ -601,5 +791,23 @@ mod tests {
         sys_disk.reported_bytes = 256;
         let too_small = OsBlockDevice::open_read_only(&sys_disk).err().unwrap();
         assert!(too_small.contains("smaller than one sector"));
+    }
+
+    #[test]
+    fn normalizes_windows_volume_device_paths_for_locking() {
+        assert_eq!(
+            normalize_windows_volume_device_path(r"e:\").as_deref(),
+            Some(r"\\.\E:")
+        );
+        assert_eq!(
+            normalize_windows_volume_device_path("F:").as_deref(),
+            Some(r"\\.\F:")
+        );
+        assert_eq!(
+            normalize_windows_volume_device_path(r"\\?\Volume{1234-5678}\").as_deref(),
+            Some(r"\\?\Volume{1234-5678}")
+        );
+        assert_eq!(normalize_windows_volume_device_path(""), None);
+        assert_eq!(normalize_windows_volume_device_path("/mnt/usb"), None);
     }
 }
