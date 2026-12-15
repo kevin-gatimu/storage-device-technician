@@ -124,6 +124,24 @@ pub struct OsBlockDevice {
     file: std::fs::File,
     size_bytes: u64,
     sector_size: u32,
+    read_only: bool,
+}
+
+fn validate_device_geometry(device: &StorageDevice) -> Result<u32, String> {
+    let sector_size = device.logical_sector_size;
+    if sector_size < 512 || !sector_size.is_power_of_two() {
+        return Err(format!(
+            "Invalid logical sector size {sector_size} on device '{}'",
+            device.id
+        ));
+    }
+    if device.reported_bytes < u64::from(sector_size) {
+        return Err(format!(
+            "Device '{}' reported size ({} bytes) is smaller than one sector ({sector_size} bytes)",
+            device.id, device.reported_bytes
+        ));
+    }
+    Ok(sector_size)
 }
 
 impl OsBlockDevice {
@@ -132,50 +150,59 @@ impl OsBlockDevice {
     /// Rejects system disks via `storage::assert_destructive_allowed` before opening any handle.
     pub fn open(device: &StorageDevice) -> Result<Self, String> {
         assert_destructive_allowed(device)?;
-
-        let sector_size = device.logical_sector_size;
-        if sector_size < 512 || !sector_size.is_power_of_two() {
-            return Err(format!(
-                "Invalid logical sector size {sector_size} on device '{}'",
-                device.id
-            ));
-        }
-        if device.reported_bytes < u64::from(sector_size) {
-            return Err(format!(
-                "Device '{}' reported size ({} bytes) is smaller than one sector ({sector_size} bytes)",
-                device.id, device.reported_bytes
-            ));
-        }
-
-        let file = open_raw_device(&device.id)?;
+        let sector_size = validate_device_geometry(device)?;
+        let file = open_raw_device(&device.id, false)?;
 
         Ok(Self {
             id: device.id.clone(),
             file,
             size_bytes: device.reported_bytes,
             sector_size,
+            read_only: false,
+        })
+    }
+
+    /// Opens a `StorageDevice` for read-only direct unbuffered I/O (e.g. non-destructive benchmarks).
+    ///
+    /// Does not require `storage::assert_destructive_allowed` because the handle is opened
+    /// read-only and rejects write operations.
+    pub fn open_read_only(device: &StorageDevice) -> Result<Self, String> {
+        let sector_size = validate_device_geometry(device)?;
+        let file = open_raw_device(&device.id, true)?;
+
+        Ok(Self {
+            id: device.id.clone(),
+            file,
+            size_bytes: device.reported_bytes,
+            sector_size,
+            read_only: true,
         })
     }
 }
 
 #[cfg(target_os = "windows")]
-fn open_raw_device(path: &str) -> Result<std::fs::File, String> {
+fn open_raw_device(path: &str, read_only: bool) -> Result<std::fs::File, String> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if read_only {
+        opts.custom_flags(FILE_FLAG_NO_BUFFERING);
+    } else {
+        opts.write(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+    }
+
+    opts.open(path)
         .map_err(|err| format!("Failed to open Windows raw device '{path}': {err}"))
 }
 
 #[cfg(target_os = "linux")]
-fn open_raw_device(path: &str) -> Result<std::fs::File, String> {
+fn open_raw_device(path: &str, read_only: bool) -> Result<std::fs::File, String> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -185,27 +212,34 @@ fn open_raw_device(path: &str) -> Result<std::fs::File, String> {
     const O_DIRECT: i32 = 0o4_0000;
     const O_SYNC: i32 = 0o401_0000;
 
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_DIRECT | O_SYNC)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if read_only {
+        opts.custom_flags(O_DIRECT);
+    } else {
+        opts.write(true).custom_flags(O_DIRECT | O_SYNC);
+    }
+
+    opts.open(path)
         .map_err(|err| format!("Failed to open Linux raw device '{path}' with O_DIRECT: {err}"))
 }
 
 #[cfg(target_os = "macos")]
-fn open_raw_device(path: &str) -> Result<std::fs::File, String> {
+fn open_raw_device(path: &str, read_only: bool) -> Result<std::fs::File, String> {
     use std::fs::OpenOptions;
 
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if !read_only {
+        opts.write(true);
+    }
+
+    opts.open(path)
         .map_err(|err| format!("Failed to open macOS raw device '{path}': {err}"))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn open_raw_device(path: &str) -> Result<std::fs::File, String> {
+fn open_raw_device(path: &str, _read_only: bool) -> Result<std::fs::File, String> {
     Err(format!(
         "Raw block device access for '{path}' is not supported on OS '{}'",
         std::env::consts::OS
@@ -272,6 +306,12 @@ impl BlockDevice for OsBlockDevice {
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err(format!(
+                "Refusing write on read-only device handle '{}'",
+                self.id
+            ));
+        }
         validate_aligned_io(
             offset,
             buf.len(),
@@ -322,6 +362,9 @@ impl BlockDevice for OsBlockDevice {
     }
 
     fn sync_all(&mut self) -> Result<(), String> {
+        if self.read_only {
+            return Err(format!("Cannot sync read-only device handle '{}'", self.id));
+        }
         self.file
             .sync_all()
             .map_err(|err| format!("Failed to sync device '{}': {err}", self.id))
@@ -490,7 +533,7 @@ pub mod sim {
 }
 
 #[cfg(test)]
-pub use sim::{FaultMode, SimBlockDevice};
+pub(crate) use sim::{FaultMode, SimBlockDevice};
 
 #[cfg(test)]
 mod tests {
@@ -530,5 +573,33 @@ mod tests {
         };
         let err = OsBlockDevice::open(&sys_disk).err().unwrap();
         assert!(err.contains("Refusing destructive operation"));
+    }
+
+    #[test]
+    fn os_block_device_open_read_only_allows_system_disk_past_safety_guard() {
+        let mut sys_disk = StorageDevice {
+            id: r"\\.\NonExistentBenchmarkTestDrive999".into(),
+            name: "System NVMe".into(),
+            bus_type: "NVMe".into(),
+            reported_bytes: 512_000_000,
+            logical_sector_size: 512,
+            removable: false,
+            is_system_disk: true,
+            mount_points: vec!["C:\\".into()],
+        };
+
+        // Read-only open must not fail with the destructive-operation guard even on a system disk.
+        let err = OsBlockDevice::open_read_only(&sys_disk).err().unwrap();
+        assert!(!err.contains("Refusing destructive operation"));
+
+        // Still validates sector size and reported size.
+        sys_disk.logical_sector_size = 300;
+        let bad_sec = OsBlockDevice::open_read_only(&sys_disk).err().unwrap();
+        assert!(bad_sec.contains("Invalid logical sector size"));
+
+        sys_disk.logical_sector_size = 512;
+        sys_disk.reported_bytes = 256;
+        let too_small = OsBlockDevice::open_read_only(&sys_disk).err().unwrap();
+        assert!(too_small.contains("smaller than one sector"));
     }
 }

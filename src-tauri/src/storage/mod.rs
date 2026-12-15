@@ -1,3 +1,4 @@
+pub mod benchmark;
 pub mod discovery;
 pub mod verify;
 

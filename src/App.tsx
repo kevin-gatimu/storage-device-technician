@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { VerifyPanel } from "./components/VerifyPanel";
+import { BenchmarkPanel } from "./components/BenchmarkPanel";
 import { formatBytes, formatErrorMessage } from "./utils/format";
 import "./App.css";
 
@@ -485,6 +486,14 @@ function App() {
 
         {activeTool === "verify" && (
           <VerifyPanel
+            selectedDevice={selectedDevice}
+            isTargetArmed={isTargetArmed}
+            onRunningChange={setIsOperationRunning}
+          />
+        )}
+
+        {activeTool === "benchmark" && (
+          <BenchmarkPanel
             selectedDevice={selectedDevice}
             isTargetArmed={isTargetArmed}
             onRunningChange={setIsOperationRunning}
