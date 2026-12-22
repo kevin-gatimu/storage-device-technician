@@ -1,6 +1,6 @@
 [package]
 name = "storage-device-technician"
-version = "0.2.0"
+version = "0.1.5"
 description = "Cross-platform storage diagnostics, fake-capacity verification, formatting, partitioning, imaging, and recovery"
 authors = ["Kevin Gatimu"]
 edition = "2024"
