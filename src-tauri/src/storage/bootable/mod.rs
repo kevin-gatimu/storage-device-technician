@@ -7,11 +7,11 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{
-    StorageDevice, assert_destructive_allowed, imaging::path_is_on_device_mounts,
+    StorageDevice, assert_destructive_allowed, format_bytes, imaging::path_is_on_device_mounts,
 };
 
 #[cfg(target_os = "windows")]
-use crate::storage::partition::parse_windows_disk_number;
+use crate::storage::partition::{SET_PARTITION_STYLE_PS, parse_windows_disk_number};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -217,11 +217,11 @@ pub fn validate_bootable_request(
         BootableMode::WindowsInstaller => MIN_INSTALLER_BYTES,
     };
     if device.reported_bytes < min_bytes {
-        let min_gib = min_bytes / (1024 * 1024 * 1024);
-        let actual_gib = device.reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         return Err(format!(
-            "Target device '{}' ({actual_gib:.1} GiB) is too small; minimum required capacity is {min_gib} GiB",
-            device.name
+            "Target device '{}' ({}) is too small; minimum required capacity is {}",
+            device.name,
+            format_bytes(device.reported_bytes),
+            format_bytes(min_bytes)
         ));
     }
 
@@ -705,11 +705,12 @@ fn partition_target_disk(
 
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
+{SET_PARTITION_STYLE_PS}
 $disk = Get-Disk -Number {disk_number}
 if ($disk.PartitionStyle -ne 'RAW') {{
   Clear-Disk -Number {disk_number} -RemoveData -RemoveOEM -Confirm:$false
 }}
-Initialize-Disk -Number {disk_number} -PartitionStyle {style}
+Set-SdtPartitionStyle {disk_number} {style}
 
 function Ensure-DriveLetter($part) {{
   if ($part.DriveLetter -and ([string]$part.DriveLetter).Trim()) {{
@@ -1292,8 +1293,9 @@ fn run_create_bootable_windows_disk_os<F: FnMut(BootableProgressEvent)>(
         phase: BootablePhase::Partitioning,
         percent: 15.0,
         message: format!(
-            "Partitioning {} ({efi_size_mib} MiB FAT32 EFI + NTFS)...",
-            device.name
+            "Partitioning {} ({} FAT32 EFI + NTFS)...",
+            device.name,
+            format_bytes(efi_size_mib * 1024 * 1024)
         ),
     });
 
@@ -1519,7 +1521,7 @@ mod tests {
             portable_os_flag: true,
         };
         let err_wtg = validate_bootable_request(&small_wtg, &wtg_req).unwrap_err();
-        assert!(err_wtg.contains("16 GiB"));
+        assert!(err_wtg.contains("capacity is 17.2 GB"));
 
         let mut small_inst = usb_32g();
         small_inst.reported_bytes = 8 * 1024 * 1024 * 1024 - 1;
@@ -1532,7 +1534,7 @@ mod tests {
             portable_os_flag: false,
         };
         let err_inst = validate_bootable_request(&small_inst, &inst_req).unwrap_err();
-        assert!(err_inst.contains("8 GiB"));
+        assert!(err_inst.contains("capacity is 8.6 GB"));
     }
 
     #[test]

@@ -269,6 +269,45 @@ fn send_windows_ioctl(file: &std::fs::File, control_code: u32) -> Result<(), std
     }
 }
 
+/// Total bytes read from and written to a physical disk, from the Windows disk counters.
+///
+/// The handle asks for no access rights, so it neither locks the disk nor needs administrator rights.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_disk_io_totals(device_id: &str) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+    // DISK_PERFORMANCE is 88 bytes and starts with BytesRead and BytesWritten.
+    let mut counters = [0i64; 11];
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .open(device_id)
+        .ok()?;
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: the handle stays open for the call, `counters` is an aligned writable buffer of the
+    // stated size, `bytes_returned` is a valid `u32`, and there is no input or overlapped pointer.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            IOCTL_DISK_PERFORMANCE,
+            std::ptr::null(),
+            0,
+            counters.as_mut_ptr().cast(),
+            std::mem::size_of_val(&counters) as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || bytes_returned < 16 {
+        return None;
+    }
+    Some((
+        u64::try_from(counters[0]).ok()?,
+        u64::try_from(counters[1]).ok()?,
+    ))
+}
+
 #[cfg(target_os = "windows")]
 fn discover_windows_disk_volume_paths(device: &StorageDevice) -> Vec<String> {
     use std::os::windows::process::CommandExt;

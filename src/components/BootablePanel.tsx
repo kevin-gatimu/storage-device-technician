@@ -108,7 +108,7 @@ const FIRMWARE_OPTIONS: readonly {
     id: "uefiGpt",
     label: "UEFI (GPT) · Recommended",
     description:
-      "Modern UEFI firmware with GPT partition table, EFI System Partition, and >2 TiB support.",
+      "Modern UEFI firmware with GPT partition table, EFI System Partition, and >2 TB support.",
   },
   {
     id: "biosMbr",

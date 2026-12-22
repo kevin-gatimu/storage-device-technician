@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::storage::{
     StorageDevice, assert_destructive_allowed,
     format::OperationResult,
+    format_bytes,
     verify::{AlignedBuf, BlockDevice},
 };
 
@@ -172,14 +173,14 @@ pub fn compute_smart_space_plan(
 
         let gap = next_boundary.saturating_sub(end_byte);
         if gap >= SMART_SPACE_MIN_GAP_BYTES {
-            let gap_mib = gap / (1024 * 1024);
             suggestions.push(SmartSpaceSuggestion {
                 partition_index: part.index,
                 current_bytes: part.size_bytes,
                 suggested_bytes: part.size_bytes.saturating_add(gap),
                 reclaimable_bytes: gap,
                 reason: format!(
-                    "{gap_mib} MiB of unallocated space immediately follows partition {} and can be reclaimed by extending it",
+                    "{} of unallocated space immediately follows partition {} and can be reclaimed by extending it",
+                    format_bytes(gap),
                     part.index
                 ),
             });
@@ -416,6 +417,28 @@ fn parse_gpt_entries<D: BlockDevice>(
     Ok(partitions)
 }
 
+/// PowerShell function that gives a cleared disk its partition style.
+///
+/// Windows reports a cleared removable disk as an initialized MBR disk, so `Initialize-Disk`
+/// refuses it with error 41001. Such a disk has to be converted instead.
+#[cfg(target_os = "windows")]
+pub(crate) const SET_PARTITION_STYLE_PS: &str = r#"
+function Set-SdtPartitionStyle($Number, $Style) {
+  Update-Disk -Number $Number -ErrorAction SilentlyContinue
+  if ((Get-Disk -Number $Number).PartitionStyle -eq 'RAW') {
+    try {
+      Initialize-Disk -Number $Number -PartitionStyle $Style -ErrorAction Stop
+    } catch {
+      if ($_.FullyQualifiedErrorId -notlike '*41001*') { throw }
+      Update-Disk -Number $Number -ErrorAction SilentlyContinue
+    }
+  }
+  if ((Get-Disk -Number $Number).PartitionStyle -ne $Style) {
+    Set-Disk -Number $Number -PartitionStyle $Style -ErrorAction Stop
+  }
+}
+"#;
+
 /// Validates and extracts the numeric disk index from a Windows `\\.\PhysicalDriveN` path.
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn parse_windows_disk_number(device_id: &str) -> Result<u32, String> {
@@ -489,11 +512,12 @@ fn initialize_partition_table_os(
 
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
+         {SET_PARTITION_STYLE_PS}\n\
          $disk = Get-Disk -Number {disk_number}\n\
          if ($disk.PartitionStyle -ne 'RAW') {{\n\
            Clear-Disk -Number {disk_number} -RemoveData -RemoveOEM -Confirm:$false\n\
          }}\n\
-         Initialize-Disk -Number {disk_number} -PartitionStyle {style}\n\
+         Set-SdtPartitionStyle {disk_number} {style}\n\
          $null = New-Partition -DiskNumber {disk_number} -UseMaximumSize"
     );
 
@@ -807,6 +831,54 @@ mod tests {
         }
     }
 
+    /// Runs the shared PowerShell function against simulated disk commands, never a real disk.
+    #[cfg(target_os = "windows")]
+    fn simulate_partition_style(reported: &str, actual: &str, wanted: &str) -> String {
+        let script = format!(
+            r#"$ErrorActionPreference = 'Stop'
+$script:reported = '{reported}'; $script:actual = '{actual}'; $script:calls = @()
+function Get-Disk($Number) {{ [PSCustomObject]@{{ PartitionStyle = $script:reported }} }}
+function Update-Disk {{ [CmdletBinding()] param($Number) }}
+function Initialize-Disk {{ [CmdletBinding()] param($Number, $PartitionStyle)
+  $script:calls += 'init'
+  if ($script:actual -eq 'BROKEN') {{ Write-Error 'write protected' -ErrorId 'StorageWMI 41002' }}
+  if ($script:actual -ne 'RAW') {{
+    $script:reported = $script:actual
+    Write-Error 'already initialized' -ErrorId 'StorageWMI 41001'
+  }}
+  $script:reported = $script:actual = $PartitionStyle }}
+function Set-Disk {{ [CmdletBinding()] param($Number, $PartitionStyle)
+  $script:calls += 'convert'; $script:reported = $script:actual = $PartitionStyle }}
+{SET_PARTITION_STYLE_PS}
+try {{ Set-SdtPartitionStyle 99 {wanted} }} catch {{ $script:calls += "error: $_" }}
+"$($script:actual) $($script:calls -join ',')""#
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn cleared_removable_disks_are_converted_instead_of_initialized() {
+        assert_eq!(simulate_partition_style("RAW", "RAW", "GPT"), "GPT init");
+        // A cleared USB stick: Windows already calls it MBR.
+        assert_eq!(simulate_partition_style("MBR", "MBR", "GPT"), "GPT convert");
+        assert_eq!(simulate_partition_style("MBR", "MBR", "MBR"), "MBR");
+        // Windows can still report RAW for a moment and then refuse to initialize.
+        assert_eq!(
+            simulate_partition_style("RAW", "MBR", "GPT"),
+            "GPT init,convert"
+        );
+        // Any other failure has to reach the user.
+        assert_eq!(
+            simulate_partition_style("RAW", "BROKEN", "GPT"),
+            "BROKEN init,error: write protected"
+        );
+    }
+
     #[test]
     fn parses_synthetic_gpt_with_utf16le_names_and_alignment() {
         let total_bytes = 64 * 1024 * 1024;
@@ -1065,7 +1137,7 @@ mod tests {
         assert_eq!(plan[0].current_bytes, 40 * MIB);
         assert_eq!(plan[0].reclaimable_bytes, 39 * MIB);
         assert_eq!(plan[0].suggested_bytes, 79 * MIB);
-        assert!(plan[0].reason.contains("39 MiB"));
+        assert!(plan[0].reason.contains("40.9 MB"));
     }
 
     #[test]

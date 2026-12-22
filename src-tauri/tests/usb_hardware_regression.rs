@@ -190,7 +190,7 @@ fn full_destructive_usb_hardware_regression() {
             cluster_size_bytes: None,
             partition_scheme: PartitionScheme::Gpt,
         };
-        let res = format_device(&usb, &req).expect("format_device failed");
+        let res = format_device(&usb, &req, &mut |_| {}).expect("format_device failed");
         assert!(res.success);
         println!("[PASS] Format GPT+exFAT: {}", res.summary);
 

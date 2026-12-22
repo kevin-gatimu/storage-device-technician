@@ -249,6 +249,31 @@ export function installDevMockTauri(): void {
             hexDump: "89 50 4E 47 0D 0A 1A 0A 00 00 00 0D 49 48 44 52",
             truncated: false,
           };
+        case "format_storage_device": {
+          const quick = (args.request as { quickFormat: boolean }).quickFormat;
+          const total = 64_023_257_088;
+          const step = (phase: string, percent: number | null) =>
+            emitChannel("onEvent", {
+              phase,
+              percent,
+              processedBytes: (total * (percent ?? 0)) / 100,
+              totalBytes: total,
+              throughputMbPerSec: percent === null ? 0 : 92.5,
+            });
+          step("partitioning", null);
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          for (const percent of quick ? [null] : [0, 20, 40, 60, 80, 99]) {
+            step("formatting", percent);
+            await new Promise((resolve) => setTimeout(resolve, 600));
+          }
+          return {
+            success: true,
+            deviceId: "\\\\.\\PhysicalDrive1",
+            summary: "Formatted SanDisk Ultra USB 3.0 as exFAT (GPT)",
+            details: "",
+            usedWslBridge: false,
+          };
+        }
         case "cancel_job":
           // Mock jobs finish immediately, so there is never one left to cancel.
           return false;

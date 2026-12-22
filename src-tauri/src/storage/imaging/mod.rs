@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::storage::recovery::salvage::SalvageReader;
 
 use crate::storage::{
-    StorageDevice, assert_destructive_allowed, verify::BlockDevice, verify::device::AlignedBuf,
+    StorageDevice, assert_destructive_allowed, format_bytes, verify::BlockDevice,
+    verify::device::AlignedBuf,
 };
 
 use self::sha256::Sha256;
@@ -305,8 +306,10 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
                 cancelled: true,
                 unreadable_bytes: salvage.unreadable_bytes,
                 summary: format!(
-                    "Backup cancelled for '{}' after {offset}/{total_bytes} bytes",
-                    device.id
+                    "Backup cancelled for '{}' after {} of {}",
+                    device.id,
+                    format_bytes(offset),
+                    format_bytes(total_bytes)
                 ),
             });
         }
@@ -447,7 +450,8 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
             )
         } else {
             format!(
-                "Backed up {total_bytes} bytes from '{}' (checksum verified: {verify_checksum})",
+                "Backed up {} from '{}' (checksum verified: {verify_checksum})",
+                format_bytes(total_bytes),
                 device.id
             )
         },

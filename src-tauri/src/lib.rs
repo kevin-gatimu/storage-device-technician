@@ -12,7 +12,9 @@ use storage::{
         inspect_windows_image as inspect_windows_image_info, run_create_bootable_windows_disk,
         validate_bootable_request,
     },
-    format::{FormatRequest, OperationResult, format_device, validate_format_request},
+    format::{
+        FormatProgressEvent, FormatRequest, OperationResult, format_device, validate_format_request,
+    },
     health::{DeviceHealthReport, inspect_device_health as inspect_storage_device_health},
     identity::{lock_drive_owners, revalidate_device, revalidate_pair},
     imaging::{
@@ -537,6 +539,7 @@ async fn initialize_partition_table(
 async fn format_storage_device(
     device: StorageDevice,
     request: FormatRequest,
+    on_event: tauri::ipc::Channel<FormatProgressEvent>,
     jobs: tauri::State<'_, JobManager>,
 ) -> Result<OperationResult, String> {
     storage::assert_destructive_allowed(&device)?;
@@ -546,7 +549,11 @@ async fn format_storage_device(
     run_on_device("Format worker", Some(lease), device, move |device| {
         storage::assert_destructive_allowed(&device)?;
         validate_format_request(&device, &request)?;
-        format_device(&device, &request)
+        format_device(&device, &request, &mut |evt| {
+            if let Err(err) = on_event.send(evt) {
+                eprintln!("Format progress channel closed: {err}");
+            }
+        })
     })
     .await
 }

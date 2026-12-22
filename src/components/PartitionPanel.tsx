@@ -160,7 +160,7 @@ const CONVERT_ACTIONS: readonly {
     id: "toMbr",
     title: "Erase and initialize as MBR",
     description:
-      "All partitions and data on this disk are lost. Leaves an empty legacy MBR partition table (<=2 TiB).",
+      "All partitions and data on this disk are lost. Leaves an empty legacy MBR partition table (<=2 TB).",
     needsDriveLetter: false,
     erasesDisk: true,
   },
@@ -1663,7 +1663,7 @@ export function PartitionPanel({
                                         : "badge-unaligned"
                                     }`}
                                   >
-                                    1 MiB
+                                    1 MB
                                   </span>
                                 </div>
                               </td>
@@ -2652,7 +2652,7 @@ export function PartitionPanel({
                     <div className="mode-option-content">
                       <strong>GPT (GUID Partition Table)</strong>
                       <span className="muted">
-                        Recommended modern layout supporting disks &gt;2 TiB and
+                        Recommended modern layout supporting disks &gt;2 TB and
                         up to 128 primary partitions.
                       </span>
                     </div>
@@ -2673,7 +2673,7 @@ export function PartitionPanel({
                       <strong>MBR (Master Boot Record)</strong>
                       <span className="muted">
                         Legacy partition table for BIOS systems and devices
-                        &le;2 TiB.
+                        &le;2 TB.
                       </span>
                     </div>
                   </label>
