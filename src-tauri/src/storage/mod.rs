@@ -120,9 +120,33 @@ fn build_supported_filesystems(wsl_caps: &wsl::WslCapabilities) -> Vec<String> {
     }
 }
 
+/// Formats a size the way the window does: decimal units, one decimal place.
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_use_decimal_units() {
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1_000), "1.0 KB");
+        assert_eq!(format_bytes(16 * 1024 * 1024), "16.8 MB");
+        assert_eq!(format_bytes(125_829_120_512), "125.8 GB");
+        assert_eq!(format_bytes(1_024_209_543_168), "1.0 TB");
+    }
 
     #[test]
     fn blocks_destructive_ops_on_system_disk() {

@@ -12,11 +12,14 @@ All notable changes to **Storage Device Technician** are documented in this file
 - A warning before closing the window while a task is running.
 - A notice when the app is running without administrator access.
 - New application icon.
+- Formatting shows a progress bar. A full format also shows the percentage, speed and time left.
 
 ### Changed
 - Redesigned interface: buttons, choices and information now look different from each other, tools are grouped by purpose, and headings use plain words.
 - The computer no longer goes to sleep while a task is running.
 - The window runs with a restrictive content security policy.
+- The window opens maximized and the tools use its full width. Text and controls are larger on very wide windows, such as a 4K monitor.
+- All sizes are shown in KB, MB, GB and TB.
 
 ### Fixed
 - Recovered photos, videos, music and documents are no longer cut short at the first end marker or a fixed size.
@@ -24,6 +27,7 @@ All notable changes to **Storage Device Technician** are documented in this file
 - One file that fails to save no longer ends the whole recovery.
 - A recovery scan that stops at its result limit now says so.
 - Checking for WSL can no longer freeze the window at startup.
+- Formatting a USB drive no longer fails with "The disk has already been initialized". The same fix covers quick partitioning, changing the partition style and creating a bootable disk.
 
 ## [0.1.4]
 

@@ -10,6 +10,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::sha256::Sha256;
+use crate::storage::format_bytes;
 
 /// Streaming I/O chunk size (256 KiB) for file backup, restore, and verification.
 const FILE_CHUNK_BYTES: usize = 256 * 1024;
@@ -619,7 +620,8 @@ fn cancelled_report(
         elapsed_ms: started.elapsed().as_millis() as u64,
         cancelled: true,
         summary: format!(
-            "{label} cancelled after {files_processed}/{total_files} files ({bytes_transferred} bytes)"
+            "{label} cancelled after {files_processed}/{total_files} files ({size})",
+            size = format_bytes(bytes_transferred)
         ),
     }
 }
@@ -987,7 +989,8 @@ pub fn run_folder_backup<F: FnMut(FileBackupProgressEvent)>(
         elapsed_ms,
         cancelled: false,
         summary: format!(
-            "Backed up {files_processed} files ({bytes_transferred} bytes, {directories_created} directories) with manifest (checksums verified: {verify_checksums})"
+            "Backed up {files_processed} files ({size}, {directories_created} directories) with manifest (checksums verified: {verify_checksums})",
+            size = format_bytes(bytes_transferred)
         ),
     })
 }
@@ -1431,7 +1434,8 @@ fn restore_from_manifest<F: FnMut(FileBackupProgressEvent)>(
         elapsed_ms,
         cancelled: false,
         summary: format!(
-            "Restored {files_processed} files ({bytes_transferred} bytes, {files_skipped} skipped, {directories_created} directories created) from manifest (checksums verified: {verify_checksums})"
+            "Restored {files_processed} files ({size}, {files_skipped} skipped, {directories_created} directories created) from manifest (checksums verified: {verify_checksums})",
+            size = format_bytes(bytes_transferred)
         ),
     })
 }
@@ -1630,7 +1634,8 @@ fn restore_without_manifest<F: FnMut(FileBackupProgressEvent)>(
         elapsed_ms,
         cancelled: false,
         summary: format!(
-            "Restored {files_processed} files ({bytes_transferred} bytes, {files_skipped} skipped, {directories_created} directories created) without manifest"
+            "Restored {files_processed} files ({size}, {files_skipped} skipped, {directories_created} directories created) without manifest",
+            size = format_bytes(bytes_transferred)
         ),
     })
 }

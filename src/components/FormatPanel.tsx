@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { PlatformCapabilities, StorageDevice } from "../App";
 import { deviceIdentityKey } from "../utils/deviceIdentity";
-import { formatErrorMessage } from "../utils/format";
+import {
+  formatBytes,
+  formatDuration,
+  formatErrorMessage,
+} from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
 
 export type FilesystemType =
   | "fat32"
@@ -28,6 +33,15 @@ export interface OperationResult {
   summary: string;
   details: string;
   usedWslBridge: boolean;
+}
+
+export interface FormatProgressEvent {
+  phase: "partitioning" | "formatting";
+  // Null when there is nothing to measure, as in a quick format.
+  percent: number | null;
+  processedBytes: number;
+  totalBytes: number;
+  throughputMbPerSec: number;
 }
 
 interface FormatPanelProps {
@@ -59,7 +73,7 @@ const FILESYSTEM_OPTIONS: readonly FilesystemOptionMeta[] = [
     label: "exFAT",
     maxLabelLength: 15,
     isLinuxFs: false,
-    description: "Cross-platform flash storage with >4 GiB file support",
+    description: "Cross-platform flash storage with >4 GB file support",
   },
   {
     id: "ntfs",
@@ -94,10 +108,10 @@ const FILESYSTEM_OPTIONS: readonly FilesystemOptionMeta[] = [
 const CLUSTER_SIZE_OPTIONS: readonly { label: string; value: number | null }[] =
   [
     { label: "Default", value: null },
-    { label: "4 KiB", value: 4096 },
-    { label: "16 KiB", value: 16384 },
-    { label: "32 KiB", value: 32768 },
-    { label: "64 KiB", value: 65536 },
+    { label: "4 KB", value: 4096 },
+    { label: "16 KB", value: 16384 },
+    { label: "32 KB", value: 32768 },
+    { label: "64 KB", value: 65536 },
   ];
 
 const LABEL_ALLOWED_PATTERN = /^[A-Za-z0-9 _-]*$/;
@@ -160,9 +174,12 @@ export function FormatPanel({
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [result, setResult] = useState<OperationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [progress, setProgress] = useState<FormatProgressEvent | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
 
   const mountedRef = useRef<boolean>(true);
   const isRunningRef = useRef<boolean>(false);
+  const progressRef = useRef<HTMLDivElement>(null);
   const activeRunIdRef = useRef<number>(0);
 
   useEffect(() => {
@@ -176,6 +193,20 @@ export function FormatPanel({
   useEffect(() => {
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
+
+  useEffect(() => {
+    if (!isRunning) {
+      return;
+    }
+    progressRef.current?.scrollIntoView({ block: "nearest" });
+    const startedAt = Date.now();
+    setElapsedSeconds(0);
+    const timer = window.setInterval(
+      () => setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000)),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
 
   const deviceKey = selectedDevice
     ? deviceIdentityKey(selectedDevice)
@@ -265,6 +296,14 @@ export function FormatPanel({
     setIsRunning(true);
     setError(null);
     setResult(null);
+    setProgress(null);
+
+    const onEvent = new Channel<FormatProgressEvent>();
+    onEvent.onmessage = (event) => {
+      if (mountedRef.current && activeRunIdRef.current === runId) {
+        setProgress(event);
+      }
+    };
 
     const request: FormatRequest = {
       filesystem,
@@ -278,6 +317,7 @@ export function FormatPanel({
       const opResult = await invoke<OperationResult>("format_storage_device", {
         device: selectedDevice,
         request,
+        onEvent,
       });
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return;
@@ -304,6 +344,8 @@ export function FormatPanel({
       }
     }
   };
+
+  const percent = progress?.percent ?? null;
 
   return (
     <section className="panel" aria-label="Format Device">
@@ -449,7 +491,7 @@ export function FormatPanel({
           </div>
           <span className="muted field-help">
             {partitionScheme === "gpt"
-              ? "GUID Partition Table — modern standard (>2 TiB support)."
+              ? "GUID Partition Table — modern standard (>2 TB support)."
               : "Master Boot Record — legacy BIOS & older media compatibility."}
           </span>
         </div>
@@ -539,6 +581,67 @@ export function FormatPanel({
           </p>
         )}
       </div>
+
+      {isRunning && (
+        <div className="verify-telemetry" ref={progressRef}>
+          <div className="progress-block">
+            <div className="progress-header">
+              <span className="progress-label" role="status">
+                {progress?.phase === "formatting"
+                  ? "Formatting the disk"
+                  : "Preparing the disk"}
+              </span>
+              {percent !== null && <ProgressPercent value={percent} running />}
+            </div>
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent === null ? undefined : Math.round(percent)}
+              aria-label="Format progress"
+            >
+              <div
+                className={`progress-fill progress-fill-active ${
+                  percent === null ? "progress-fill-waiting" : ""
+                }`}
+                style={percent === null ? undefined : { width: `${percent}%` }}
+              />
+            </div>
+          </div>
+          <dl className="telemetry-grid">
+            {progress !== null && percent !== null && (
+              <>
+                <div className="summary-item">
+                  <dt>Processed / Total</dt>
+                  <dd className="tabular-nums">
+                    {formatBytes(progress.processedBytes)} /{" "}
+                    {formatBytes(progress.totalBytes)}
+                  </dd>
+                </div>
+                <div className="summary-item">
+                  <dt>Speed</dt>
+                  <dd className="tabular-nums">
+                    {progress.throughputMbPerSec.toFixed(1)} MB/s
+                  </dd>
+                </div>
+              </>
+            )}
+            <div className="summary-item">
+              <dt>Time elapsed</dt>
+              <dd className="tabular-nums">
+                {elapsedSeconds < 60
+                  ? `${elapsedSeconds} s`
+                  : formatDuration(elapsedSeconds * 1000)}
+              </dd>
+            </div>
+          </dl>
+          <p className="muted verify-hint">
+            Keep the disk plugged in until this finishes. Formatting can't be
+            cancelled.
+          </p>
+        </div>
+      )}
 
       {error && (
         <div className="banner banner-error" role="alert">

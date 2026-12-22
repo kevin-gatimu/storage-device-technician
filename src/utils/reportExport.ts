@@ -220,8 +220,8 @@ export function benchmarkReportModel(
   ];
   if (report) {
     sections.push(
-      metricSection("Sequential 1 MiB read", report.seq1mRead),
-      metricSection("Sequential 1 MiB write", report.seq1mWrite),
+      metricSection("Sequential 1 MB read", report.seq1mRead),
+      metricSection("Sequential 1 MB write", report.seq1mWrite),
       metricSection("Random 4K read", report.rand4kRead),
       metricSection("Random 4K write", report.rand4kWrite),
       {

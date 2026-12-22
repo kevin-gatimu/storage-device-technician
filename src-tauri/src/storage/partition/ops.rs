@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::storage::{
     StorageDevice, assert_destructive_allowed,
     format::{FilesystemType, OperationResult},
+    format_bytes,
     identity::owns_drive_letter,
     imaging::{ImagePhase, ImageProgressEvent},
     partition::PartitionScheme,
@@ -16,7 +17,7 @@ use crate::storage::{
 
 #[cfg(target_os = "windows")]
 use crate::storage::{
-    partition::parse_windows_disk_number,
+    partition::{SET_PARTITION_STYLE_PS, parse_windows_disk_number},
     wsl::{WslAttachedDisk, decode_wsl_output, detect_wsl_capabilities},
 };
 
@@ -161,8 +162,12 @@ pub fn validate_quick_partition(
     let required = u64::from(req.count).saturating_mul(MIN_PARTITION_BYTES);
     if device.reported_bytes < required {
         return Err(format!(
-            "Device '{}' ({} bytes) is too small for {} partitions of at least 16 MiB ({} bytes required)",
-            device.name, device.reported_bytes, req.count, required
+            "Device '{}' ({}) is too small for {} partitions of at least {} ({} required)",
+            device.name,
+            format_bytes(device.reported_bytes),
+            req.count,
+            format_bytes(MIN_PARTITION_BYTES),
+            format_bytes(required)
         ));
     }
 
@@ -205,7 +210,9 @@ pub fn validate_resize_request(
     }
     if new_size_bytes < MIN_PARTITION_BYTES {
         return Err(format!(
-            "Requested partition size ({new_size_bytes} bytes) is below minimum 16 MiB ({MIN_PARTITION_BYTES} bytes)"
+            "Requested partition size ({}) is below the minimum of {}",
+            format_bytes(new_size_bytes),
+            format_bytes(MIN_PARTITION_BYTES)
         ));
     }
     if new_size_bytes > device.reported_bytes {
@@ -263,8 +270,9 @@ fn validate_create_request(
 
     if req.size_bytes < MIN_PARTITION_BYTES {
         return Err(format!(
-            "Requested partition size ({} bytes) is below minimum 16 MiB ({MIN_PARTITION_BYTES} bytes)",
-            req.size_bytes
+            "Requested partition size ({}) is below the minimum of {}",
+            format_bytes(req.size_bytes),
+            format_bytes(MIN_PARTITION_BYTES)
         ));
     }
     if req.size_bytes > device.reported_bytes {
@@ -512,7 +520,7 @@ $label = $env:SDT_LABEL
 $dl = $env:SDT_DRIVE_LETTER
 $disk = Get-Disk -Number $diskNum
 if ($disk.PartitionStyle -eq 'RAW') {
-  Initialize-Disk -Number $diskNum -PartitionStyle GPT
+  Set-SdtPartitionStyle $diskNum 'GPT'
   $disk = Get-Disk -Number $diskNum
 }
 $free = [uint64]$disk.LargestFreeExtent
@@ -550,7 +558,7 @@ $vol = Format-Volume @fmtParams
 
     let dl_env = drive_letter.map(|c| c.to_string()).unwrap_or_default();
     let out = run_powershell_env(
-        script,
+        &format!("{SET_PARTITION_STYLE_PS}{script}"),
         &[
             ("SDT_DISK_NUMBER", disk_number.to_string()),
             ("SDT_SIZE_BYTES", req.size_bytes.to_string()),
@@ -571,9 +579,9 @@ $vol = Format-Volume @fmtParams
         ),
         details: if out.is_empty() {
             format!(
-                "Created and formatted {} partition ({} bytes) on {}",
+                "Created and formatted {} partition ({}) on {}",
                 fs_display_name(req.filesystem),
-                req.size_bytes,
+                format_bytes(req.size_bytes),
                 device.id
             )
         } else {
@@ -615,7 +623,10 @@ fn create_partition_os(
         }
     }
     let start = start_mib.ok_or_else(|| {
-        format!("No contiguous {size_mib} MiB unallocated region found on {dev_path}")
+        format!(
+            "No unallocated space of {} found on {dev_path}",
+            format_bytes(size_mib * 1024 * 1024)
+        )
     })?;
     let end = start.saturating_add(size_mib);
     let start_arg = format!("{start}MiB");
@@ -903,8 +914,9 @@ $updated = Get-Partition -DiskNumber $diskNum -PartitionNumber $partNum
         success: true,
         device_id: device.id.clone(),
         summary: format!(
-            "Resized partition {partition_index} on {} to {new_size_bytes} bytes",
-            device.name
+            "Resized partition {partition_index} on {} to {}",
+            device.name,
+            format_bytes(new_size_bytes),
         ),
         details: out,
         used_wsl_bridge: false,
@@ -943,8 +955,9 @@ fn resize_partition_os(
         success: true,
         device_id: device.id.clone(),
         summary: format!(
-            "Resized partition {partition_index} on {} to {new_size_bytes} bytes",
-            device.name
+            "Resized partition {partition_index} on {} to {}",
+            device.name,
+            format_bytes(new_size_bytes),
         ),
         details: if out.is_empty() {
             format!("Executed `parted -s {dev_path} resizepart {partition_index} {end_arg}`")
@@ -969,8 +982,9 @@ fn resize_partition_os(
         success: true,
         device_id: device.id.clone(),
         summary: format!(
-            "Resized partition {partition_index} on {} to {new_size_bytes} bytes",
-            device.name
+            "Resized partition {partition_index} on {} to {}",
+            device.name,
+            format_bytes(new_size_bytes),
         ),
         details: out,
         used_wsl_bridge: false,
@@ -1182,7 +1196,7 @@ $disk = Get-Disk -Number $diskNum
 if ($disk.PartitionStyle -ne 'RAW') {
   Clear-Disk -Number $diskNum -RemoveData -RemoveOEM -Confirm:$false
 }
-Initialize-Disk -Number $diskNum -PartitionStyle $style
+Set-SdtPartitionStyle $diskNum $style
 $disk = Get-Disk -Number $diskNum
 $usable = [uint64]$disk.LargestFreeExtent
 $align = [uint64]1048576
@@ -1218,7 +1232,7 @@ $results | ConvertTo-Json -Compress
 "#;
 
             let out = run_powershell_env(
-                script,
+                &format!("{SET_PARTITION_STYLE_PS}{script}"),
                 &[
                     ("SDT_DISK_NUMBER", disk_number.to_string()),
                     ("SDT_STYLE", style.to_string()),
@@ -1927,10 +1941,10 @@ $disk = Get-Disk -Number $diskNum
 if ($disk.PartitionStyle -ne 'RAW') {
   Clear-Disk -Number $diskNum -RemoveData -RemoveOEM -Confirm:$false
 }
-Initialize-Disk -Number $diskNum -PartitionStyle $style
+Set-SdtPartitionStyle $diskNum $style
 "#;
             run_powershell_env(
-                script,
+                &format!("{SET_PARTITION_STYLE_PS}{script}"),
                 &[
                     ("SDT_DISK_NUMBER", disk_number.to_string()),
                     ("SDT_STYLE", style.to_string()),
@@ -2271,8 +2285,10 @@ pub fn run_clone_block_device<S: BlockDevice, T: BlockDevice, F: FnMut(ImageProg
         success: true,
         device_id: target_meta.id.clone(),
         summary: format!(
-            "Cloned {} ({total_bytes} bytes) to {}",
-            source_meta.name, target_meta.name
+            "Cloned {} ({}) to {}",
+            source_meta.name,
+            format_bytes(total_bytes),
+            target_meta.name
         ),
         details: format!(
             "Streamed {total_bytes} bytes from '{}' to '{}' in {} ms",

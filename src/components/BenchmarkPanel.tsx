@@ -66,16 +66,16 @@ interface BenchmarkPanelProps {
 }
 
 const SEQ_SIZE_PRESETS: readonly { label: string; bytes: number }[] = [
-  { label: "64 MiB", bytes: 64 * 1024 * 1024 },
-  { label: "256 MiB", bytes: 256 * 1024 * 1024 },
-  { label: "1 GiB", bytes: 1024 * 1024 * 1024 },
+  { label: "64 MB", bytes: 64 * 1024 * 1024 },
+  { label: "256 MB", bytes: 256 * 1024 * 1024 },
+  { label: "1 GB", bytes: 1024 * 1024 * 1024 },
 ];
 
 const RAND_OPS_PRESETS: readonly number[] = [256, 512, 1024];
 
 const PHASE_LABELS: Record<BenchmarkPhase, string> = {
-  seq1mRead: "Seq 1 MiB Read",
-  seq1mWrite: "Seq 1 MiB Write",
+  seq1mRead: "Seq 1 MB Read",
+  seq1mWrite: "Seq 1 MB Write",
   rand4kRead: "Random 4K Read",
   rand4kWrite: "Random 4K Write",
   complete: "Complete",
@@ -101,13 +101,13 @@ interface WorkloadRowMeta {
 const WORKLOAD_ROWS: readonly WorkloadRowMeta[] = [
   {
     key: "seq1mRead",
-    label: "Sequential 1 MiB Read",
+    label: "Sequential 1 MB Read",
     isWrite: false,
     barClass: "bench-bar-seq-read",
   },
   {
     key: "seq1mWrite",
-    label: "Sequential 1 MiB Write",
+    label: "Sequential 1 MB Write",
     isWrite: true,
     barClass: "bench-bar-seq-write",
   },
@@ -365,7 +365,7 @@ export function BenchmarkPanel({
           <div className="mode-option-content">
             <strong>Read-Only (Safe)</strong>
             <span className="muted">
-              Runs Sequential 1 MiB and Random 4K reads only. Safe on any
+              Runs Sequential 1 MB and Random 4K reads only. Safe on any
               selected drive, including system disks and locked disks.
             </span>
           </div>
@@ -414,7 +414,7 @@ export function BenchmarkPanel({
       <div className="preset-grid">
         <div className="preset-group">
           <span className="preset-label" id="seq-size-label">
-            Sequential 1 MiB Test Size
+            Sequential 1 MB Test Size
           </span>
           <div
             className="preset-options"
