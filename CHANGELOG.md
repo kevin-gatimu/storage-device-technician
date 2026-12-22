@@ -2,7 +2,7 @@
 
 All notable changes to **Storage Device Technician** are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-22
 
 ### Added
 - Deleted files on NTFS, FAT32 and exFAT can be found by name, with their original folders. Searching by content remains for formatted or damaged disks, and now also finds HEIC and M4A.

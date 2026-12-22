@@ -1,7 +1,7 @@
 {
   "name": "storage-device-technician",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.2.0",
   "type": "module",
   "packageManager": "pnpm@12.29.0",
   "scripts": {
