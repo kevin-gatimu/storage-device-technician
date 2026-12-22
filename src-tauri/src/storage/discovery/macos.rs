@@ -41,15 +41,13 @@ pub(crate) fn discover() -> Result<Vec<StorageDevice>, String> {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("/dev/")
             && let Some(disk_id) = rest.split_whitespace().next()
+            && let Ok(info_out) = Command::new("diskutil").args(["info", disk_id]).output()
+            && info_out.status.success()
         {
-            if let Ok(info_out) = Command::new("diskutil").args(["info", disk_id]).output()
-                && info_out.status.success()
-            {
-                if !combined.is_empty() {
-                    combined.push_str("\n**********\n");
-                }
-                combined.push_str(&String::from_utf8_lossy(&info_out.stdout));
+            if !combined.is_empty() {
+                combined.push_str("\n**********\n");
             }
+            combined.push_str(&String::from_utf8_lossy(&info_out.stdout));
         }
     }
 
