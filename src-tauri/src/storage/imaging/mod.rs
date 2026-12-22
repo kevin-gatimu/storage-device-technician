@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::storage::recovery::salvage::SalvageReader;
+
 use crate::storage::{
     StorageDevice, assert_destructive_allowed, verify::BlockDevice, verify::device::AlignedBuf,
 };
@@ -62,6 +64,8 @@ pub struct ImageReport {
     pub checksum_verified: bool,
     pub elapsed_ms: u64,
     pub cancelled: bool,
+    /// Bytes on bad sectors, which are zeros in the image.
+    pub unreadable_bytes: u64,
     pub summary: String,
 }
 
@@ -259,6 +263,7 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
             checksum_verified: false,
             elapsed_ms: started.elapsed().as_millis() as u64,
             cancelled: true,
+            unreadable_bytes: 0,
             summary: format!(
                 "Backup cancelled for '{}' before writing any bytes",
                 device.id
@@ -276,6 +281,7 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
     })?;
 
     let mut hasher = Sha256::new();
+    let mut salvage = SalvageReader::default();
     let mut offset: u64 = 0;
     let read_weight = if verify_checksum { 50.0 } else { 100.0 };
 
@@ -297,6 +303,7 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
                 checksum_verified: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cancelled: true,
+                unreadable_bytes: salvage.unreadable_bytes,
                 summary: format!(
                     "Backup cancelled for '{}' after {offset}/{total_bytes} bytes",
                     device.id
@@ -305,7 +312,7 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
         }
 
         let len = (chunk_bytes as u64).min(total_bytes - offset) as usize;
-        block_dev.read_at(offset, &mut buf.as_mut_slice()[..len])?;
+        salvage.read(block_dev, offset, &mut buf.as_mut_slice()[..len])?;
         out_file
             .write_all(&buf.as_slice()[..len])
             .map_err(|err| format!("Failed writing image '{}': {err}", output_path.display()))?;
@@ -379,6 +386,7 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
                     checksum_verified: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     cancelled: true,
+                    unreadable_bytes: salvage.unreadable_bytes,
                     summary: format!("Backup verification cancelled for '{}'", device.id),
                 });
             }
@@ -431,10 +439,18 @@ pub fn run_backup<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
         checksum_verified: verify_checksum,
         elapsed_ms: elapsed.as_millis() as u64,
         cancelled: false,
-        summary: format!(
-            "Backed up {total_bytes} bytes from '{}' (checksum verified: {verify_checksum})",
-            device.id
-        ),
+        unreadable_bytes: salvage.unreadable_bytes,
+        summary: if salvage.unreadable_bytes > 0 {
+            format!(
+                "Backed up '{}', but {} bytes were on bad sectors and are zeros in the image",
+                device.id, salvage.unreadable_bytes
+            )
+        } else {
+            format!(
+                "Backed up {total_bytes} bytes from '{}' (checksum verified: {verify_checksum})",
+                device.id
+            )
+        },
     })
 }
 
@@ -513,6 +529,7 @@ pub fn run_restore<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
             checksum_verified: false,
             elapsed_ms: started.elapsed().as_millis() as u64,
             cancelled: true,
+            unreadable_bytes: 0,
             summary: format!(
                 "Restore cancelled for '{}' before writing any bytes",
                 device.id
@@ -551,6 +568,7 @@ pub fn run_restore<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
                     checksum_verified: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     cancelled: true,
+                    unreadable_bytes: 0,
                     summary: format!(
                         "Restore cancelled for '{}' during pre-write checksum verification",
                         device.id
@@ -619,6 +637,7 @@ pub fn run_restore<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
                 checksum_verified,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cancelled: true,
+                unreadable_bytes: 0,
                 summary: format!(
                     "Restore cancelled for '{}' after {offset}/{file_len} bytes",
                     device.id
@@ -671,6 +690,7 @@ pub fn run_restore<D: BlockDevice, F: FnMut(ImageProgressEvent)>(
         checksum_verified,
         elapsed_ms: elapsed.as_millis() as u64,
         cancelled: false,
+        unreadable_bytes: 0,
         summary: format!(
             "Restored {file_len} bytes to '{}' (checksum verified: {checksum_verified})",
             device.id
@@ -702,6 +722,7 @@ mod tests {
             removable: !is_system,
             is_system_disk: is_system,
             mount_points: mounts,
+            stable_id: None,
         }
     }
 
@@ -967,6 +988,7 @@ mod tests {
             checksum_verified: true,
             elapsed_ms: 15,
             cancelled: false,
+            unreadable_bytes: 0,
             summary: "ok".into(),
         };
         let rep_json = serde_json::to_value(&report).unwrap();
@@ -975,5 +997,37 @@ mod tests {
         assert_eq!(rep_json["bytesTransferred"], 2048);
         assert_eq!(rep_json["checksumVerified"], true);
         assert_eq!(rep_json["elapsedMs"], 15);
+    }
+
+    #[test]
+    fn backup_continues_past_bad_sectors_and_says_so() {
+        use crate::storage::recovery::salvage::tests::FaultyDisk;
+
+        let size = 2 * 1024 * 1024u64;
+        let mut disk = FaultyDisk {
+            data: vec![7; size as usize],
+            bad: std::iter::once(8192..8704).collect(),
+            unplugged: false,
+        };
+        let device = StorageDevice {
+            id: "disk".into(),
+            name: "Failing".into(),
+            bus_type: "USB".into(),
+            reported_bytes: size,
+            logical_sector_size: 512,
+            removable: true,
+            is_system_disk: false,
+            mount_points: Vec::new(),
+            stable_id: None,
+        };
+        let path = std::env::temp_dir().join(format!("sdt_bad_{}.img", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        let report = run_backup(&device, &mut disk, &path, true, &cancel, |_| {}).unwrap();
+        let image = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(report.unreadable_bytes, 4096);
+        assert!(report.summary.contains("bad sectors"));
+        assert_eq!(image.len() as u64, size);
+        assert_eq!(image.iter().filter(|b| **b == 0).count(), 4096);
     }
 }

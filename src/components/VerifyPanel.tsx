@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
+import { verifyReportModel, type ReportModel } from "../utils/reportExport";
+import { ReportExport } from "./ReportExport";
 
 export type VerifyMode = "fastProbe" | "fullSurface";
 
@@ -111,7 +119,7 @@ function getDisabledReason(
     return "Blocked: verification writes test patterns and cannot run on a system disk.";
   }
   if (!isTargetArmed) {
-    return "Arm the target device above before starting destructive write verification.";
+    return "Unlock the disk above before starting destructive write verification.";
   }
   return null;
 }
@@ -128,8 +136,11 @@ export function VerifyPanel({
   const [report, setReport] = useState<VerifyReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [exportModel, setExportModel] = useState<ReportModel | null>(null);
+
   const mountedRef = useRef<boolean>(true);
   const activeRunIdRef = useRef<number>(0);
+  const jobIdRef = useRef<string | null>(null);
   const isRunningRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -143,14 +154,20 @@ export function VerifyPanel({
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+
   useEffect(() => {
-    if (!isRunningRef.current) {
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
+      setExportModel(null);
       setProgress(null);
       setReport(null);
       setError(null);
       setIsCancelling(false);
     }
-  }, [selectedDevice?.id]);
+  }, [deviceKey]);
 
   const canStart =
     Boolean(selectedDevice) &&
@@ -168,11 +185,15 @@ export function VerifyPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
     setError(null);
     setReport(null);
+    setExportModel(null);
+    const run = { device: selectedDevice, startedAt: new Date() };
     setProgress({
       phase: mode === "fastProbe" ? "probing" : "writing",
       percent: 0,
@@ -194,6 +215,7 @@ export function VerifyPanel({
 
     try {
       const result = await invoke<VerifyReport>("start_verify_device", {
+        jobId,
         device: selectedDevice,
         mode,
         onEvent: channel,
@@ -202,19 +224,22 @@ export function VerifyPanel({
         return;
       }
       setReport(result);
+      setExportModel(verifyReportModel(run, mode, result, null));
     } catch (err) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return;
       }
-      setError(
-        formatErrorMessage(
-          err,
-          "Verification failed. Check device permissions and elevation status.",
-        ),
+      const message = formatErrorMessage(
+        err,
+        "Verification failed. Check device permissions and elevation status.",
       );
+      setError(message);
+      setExportModel(verifyReportModel(run, mode, null, message));
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -227,16 +252,22 @@ export function VerifyPanel({
     if (!isRunning || isCancelling) {
       return;
     }
+    const jobId = jobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancelling(true);
+    setError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_verify_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancelling(false);
-        setError(
-          formatErrorMessage(err, "Unable to cancel verification operation."),
-        );
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && jobIdRef.current === jobId) {
+      setIsCancelling(false);
+      setError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
@@ -265,7 +296,7 @@ export function VerifyPanel({
     <section className="panel" aria-label="Fake Capacity & Surface Verify">
       <div className="panel-header">
         <div className="panel-title-group">
-          <h3>Verification Mode &amp; Execution</h3>
+          <h3>Check settings</h3>
           {displayPhase && (
             <span
               className={`badge phase-badge phase-badge-${displayPhase}`}
@@ -276,26 +307,6 @@ export function VerifyPanel({
           )}
         </div>
 
-        <div className="verify-actions">
-          {isRunning && (
-            <button
-              type="button"
-              className="btn-danger"
-              onClick={() => void handleCancel()}
-              disabled={isCancelling}
-            >
-              {isCancelling ? "Cancelling..." : "Cancel"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => void handleStart()}
-            disabled={!canStart}
-          >
-            {isRunning ? "Verifying..." : "Start Verification"}
-          </button>
-        </div>
       </div>
 
       <fieldset className="mode-selector" disabled={isRunning}>
@@ -341,11 +352,31 @@ export function VerifyPanel({
         </label>
       </fieldset>
 
-      {disabledReason && (
-        <p className="muted verify-hint" role="status">
-          {disabledReason}
-        </p>
-      )}
+      <div className="action-bar">
+        {isRunning && (
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void handleCancel()}
+            disabled={isCancelling}
+          >
+            {isCancelling ? "Cancelling..." : "Cancel"}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-danger"
+          onClick={() => void handleStart()}
+          disabled={!canStart}
+        >
+          {isRunning ? "Verifying..." : "Start Verification"}
+        </button>
+        {disabledReason && (
+          <p className="muted verify-hint" role="status">
+            {disabledReason}
+          </p>
+        )}
+      </div>
 
       {error && (
         <div className="banner banner-error" role="alert">
@@ -360,6 +391,8 @@ export function VerifyPanel({
         <VerdictBanner report={report} />
       )}
 
+      {exportModel && !isRunning && <ReportExport model={exportModel} />}
+
       {showTelemetry && (
         <div className="verify-telemetry" aria-live="polite">
           <div className="progress-block">
@@ -369,9 +402,7 @@ export function VerifyPanel({
                   ? `${PHASE_LABELS[displayPhase]} progress`
                   : "Progress"}
               </span>
-              <span className="progress-percent">
-                {displayPercent.toFixed(1)}%
-              </span>
+              <ProgressPercent value={displayPercent} running={isRunning} />
             </div>
             <div
               className="progress-track"
@@ -543,7 +574,11 @@ function VerdictBanner({ report }: { report: VerifyReport }) {
   return (
     <div className="banner banner-success verdict-banner" role="status">
       <div className="banner-body">
-        <strong>Genuine Drive Verified</strong>
+        <strong>
+          {report.mode === "fastProbe"
+            ? "Quick Probe Passed (Not a Full Surface Check)"
+            : "Genuine Drive Verified"}
+        </strong>
         {report.summary && <p>{report.summary}</p>}
         <div className="verdict-metrics">
           <span>

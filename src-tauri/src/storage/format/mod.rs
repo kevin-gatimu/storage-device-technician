@@ -655,6 +655,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: vec!["E:\\".into()],
+            stable_id: None,
         }
     }
 
@@ -668,6 +669,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         }
     }
 

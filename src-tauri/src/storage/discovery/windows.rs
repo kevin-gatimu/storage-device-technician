@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::storage::StorageDevice;
 
-use super::{normalize_bus_type, push_unique_mount};
+use super::{combine_stable_id, normalize_bus_type, push_unique_mount};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -36,6 +36,8 @@ Get-Disk | Sort-Object Number | ForEach-Object {
     IsBoot = [bool]$d.IsBoot
     IsRemovable = [bool]$d.IsRemovable -or (($vols | Where-Object { $_.DriveType -eq 'Removable' }).Count -gt 0)
     MountPoints = @($mounts)
+    SerialNumber = [string]$d.SerialNumber
+    UniqueId = [string]$d.UniqueId
   }
 } | ConvertTo-Json -Depth 3
 "#;
@@ -95,6 +97,10 @@ struct RawWindowsDisk {
     mount_points: Option<Value>,
     #[serde(default)]
     drive_letters: Option<Value>,
+    #[serde(default)]
+    serial_number: Option<String>,
+    #[serde(default)]
+    unique_id: Option<String>,
 }
 
 /// Parses PowerShell `Get-Disk` JSON output (single object or array) into `StorageDevice` entries.
@@ -167,6 +173,10 @@ pub(crate) fn parse_windows_disks_json(
             removable,
             is_system_disk,
             mount_points,
+            stable_id: combine_stable_id(&[
+                ("serial", raw.serial_number.as_deref()),
+                ("uid", raw.unique_id.as_deref()),
+            ]),
         });
     }
 
@@ -352,6 +362,22 @@ mod tests {
         assert!(devices[2].removable);
         assert!(!devices[2].is_system_disk);
         assert!(devices[2].mount_points.is_empty());
+    }
+
+    #[test]
+    fn parses_serial_and_unique_id_into_stable_id() {
+        let json = r#"[
+            {"Number": 1, "SerialNumber": " 4C530001 ", "UniqueId": "5000C500A1B2"},
+            {"Number": 2, "SerialNumber": "0000_0000_0000_0000.", "UniqueId": ""},
+            {"Number": 3, "SerialNumber": null}
+        ]"#;
+        let devices = parse_windows_disks_json(json, "C:").unwrap();
+        assert_eq!(
+            devices[0].stable_id.as_deref(),
+            Some("serial:4C530001|uid:5000C500A1B2")
+        );
+        assert_eq!(devices[1].stable_id, None);
+        assert_eq!(devices[2].stable_id, None);
     }
 
     #[test]

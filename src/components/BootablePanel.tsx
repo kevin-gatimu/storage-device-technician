@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
+import { PathField } from "./PathField";
 
 export type BootableMode = "windowsToGo" | "windowsInstaller";
 
@@ -177,7 +184,7 @@ function getDisabledReason(
     return "Blocked: creating a bootable disk erases all partitions and cannot run on a system disk.";
   }
   if (!isTargetArmed) {
-    return "Arm the target device above before creating a bootable Windows disk.";
+    return "Unlock the disk above before creating a bootable Windows disk.";
   }
   if (trimmedImagePath.length === 0) {
     return "Enter the path to a Windows .iso, .wim, or .esd image.";
@@ -223,6 +230,7 @@ export function BootablePanel({
 
   const mountedRef = useRef<boolean>(true);
   const activeRunIdRef = useRef<number>(0);
+  const jobIdRef = useRef<string | null>(null);
   const activeInspectIdRef = useRef<number>(0);
   const isRunningRef = useRef<boolean>(false);
 
@@ -238,15 +246,24 @@ export function BootablePanel({
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+
   useEffect(() => {
-    if (!isRunningRef.current) {
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
       setProgress(null);
       setReport(null);
       setError(null);
       setIsCancelling(false);
-      setConfirmDestructive(false);
     }
-  }, [selectedDevice?.id]);
+  }, [deviceKey]);
+
+  // Confirmation never carries over to another disk, even while a job runs.
+  useEffect(() => {
+    setConfirmDestructive(false);
+  }, [deviceKey]);
 
   useEffect(() => {
     if (!isTargetArmed) {
@@ -350,6 +367,8 @@ export function BootablePanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
@@ -382,6 +401,7 @@ export function BootablePanel({
       const opReport = await invoke<BootableWindowsReport>(
         "create_bootable_windows_disk",
         {
+          jobId,
           device: selectedDevice,
           request,
           onEvent: channel,
@@ -408,6 +428,8 @@ export function BootablePanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -420,16 +442,22 @@ export function BootablePanel({
     if (!isRunning || isCancelling) {
       return;
     }
+    const jobId = jobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancelling(true);
+    setError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_bootable_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancelling(false);
-        setError(
-          formatErrorMessage(err, "Unable to cancel bootable disk operation."),
-        );
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && jobIdRef.current === jobId) {
+      setIsCancelling(false);
+      setError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
@@ -451,7 +479,7 @@ export function BootablePanel({
     <section className="panel" aria-label="Bootable Windows Disk">
       <div className="panel-header">
         <div className="panel-title-group">
-          <h3>Bootable Windows Disk Configuration</h3>
+          <h3>Bootable disk settings</h3>
           <span className="badge badge-neutral">
             {getModeShortLabel(mode)} · {getFirmwareShortLabel(firmware)}
           </span>
@@ -465,28 +493,6 @@ export function BootablePanel({
           )}
         </div>
 
-        <div className="verify-actions">
-          {isRunning && (
-            <button
-              type="button"
-              className="btn-danger"
-              disabled={isCancelling}
-              onClick={() => void handleCancel()}
-            >
-              {isCancelling ? "Cancelling..." : "Cancel"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-danger"
-            disabled={!canCreate}
-            onClick={() => void handleCreateBootableDisk()}
-          >
-            {isRunning
-              ? "Creating Bootable Disk..."
-              : "Create Bootable Disk"}
-          </button>
-        </div>
       </div>
 
       <div className="form-section">
@@ -529,16 +535,23 @@ export function BootablePanel({
         <label className="preset-label" htmlFor="bootable-image-path">
           Windows Image Path (.iso, .wim, .esd)
         </label>
-        <div className="bootable-image-row">
-          <input
-            id="bootable-image-path"
-            type="text"
-            className="text-input mono bootable-image-input"
-            placeholder="e.g. D:\ISOs\Windows11_x64.iso or D:\sources\install.wim"
-            value={imagePath}
-            disabled={isRunning}
-            onChange={(e) => handleImagePathChange(e.target.value)}
-          />
+        <PathField
+          id="bootable-image-path"
+          kind="openFile"
+          browseLabel="Browse for Windows image"
+          filters={[
+            {
+              name: "Windows image",
+              // Installer mode only accepts .iso.
+              extensions:
+                mode === "windowsInstaller" ? ["iso"] : ["iso", "wim", "esd"],
+            },
+          ]}
+          placeholder="e.g. D:\ISOs\Windows11_x64.iso or D:\sources\install.wim"
+          value={imagePath}
+          disabled={isRunning}
+          onChange={handleImagePathChange}
+        >
           <button
             type="button"
             className="btn-secondary"
@@ -549,7 +562,7 @@ export function BootablePanel({
           >
             {isInspecting ? "Inspecting..." : "Inspect Editions"}
           </button>
-        </div>
+        </PathField>
         <span className="muted field-help">
           Select a local Windows ISO, WIM, or ESD file, then click Inspect
           Editions to list available SKUs.
@@ -748,11 +761,33 @@ export function BootablePanel({
         </label>
       </div>
 
-      {disabledReason && (
-        <p className="muted verify-hint" role="status">
-          {disabledReason}
-        </p>
-      )}
+      <div className="action-bar">
+        {isRunning && (
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={isCancelling}
+            onClick={() => void handleCancel()}
+          >
+            {isCancelling ? "Cancelling..." : "Cancel"}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-danger"
+          disabled={!canCreate}
+          onClick={() => void handleCreateBootableDisk()}
+        >
+          {isRunning
+            ? "Creating Bootable Disk..."
+            : "Create Bootable Disk"}
+        </button>
+        {disabledReason && (
+          <p className="muted verify-hint" role="status">
+            {disabledReason}
+          </p>
+        )}
+      </div>
 
       {error && (
         <div className="banner banner-error" role="alert">
@@ -817,9 +852,7 @@ export function BootablePanel({
                   ? `${PHASE_LABELS[displayPhase]} progress`
                   : "Progress"}
               </span>
-              <span className="progress-percent">
-                {displayPercent.toFixed(1)}%
-              </span>
+              <ProgressPercent value={displayPercent} running={isRunning} />
             </div>
             <div
               className="progress-track"

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::storage::{
     StorageDevice, assert_destructive_allowed,
     format::{FilesystemType, OperationResult},
+    identity::owns_drive_letter,
     imaging::{ImagePhase, ImageProgressEvent},
     partition::PartitionScheme,
     verify::{AlignedBuf, BlockDevice},
@@ -1864,20 +1865,42 @@ fn check_partition_filesystem_os(
     ))
 }
 
+/// Validates a conversion: the disk must not be a system disk, and for the volume-level actions a
+/// supplied drive letter must belong to the selected disk.
+pub fn validate_convert_request(
+    device: &StorageDevice,
+    action: ConvertAction,
+    drive_letter: Option<&str>,
+) -> Result<Option<char>, String> {
+    assert_destructive_allowed(device)?;
+
+    let letter = match drive_letter {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_drive_letter(raw)?),
+        _ => None,
+    };
+
+    if matches!(
+        action,
+        ConvertAction::RebuildMbr | ConvertAction::Fat32ToNtfs
+    ) && let Some(letter) = letter
+        && !owns_drive_letter(device, letter)
+    {
+        return Err(format!(
+            "Refusing conversion: drive {letter}: is not on the selected disk '{}' ({})",
+            device.name, device.id
+        ));
+    }
+
+    Ok(letter)
+}
+
 /// Converts a disk partition style (`ToGpt`/`ToMbr`), rebuilds MBR boot sectors, or converts FAT32 to NTFS.
 pub fn convert_partition_or_disk(
     device: &StorageDevice,
     action: ConvertAction,
     drive_letter: Option<String>,
 ) -> Result<OperationResult, String> {
-    if matches!(action, ConvertAction::ToGpt | ConvertAction::ToMbr) {
-        assert_destructive_allowed(device)?;
-    }
-
-    let validated_letter = match drive_letter.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(validate_drive_letter(raw)?),
-        _ => None,
-    };
+    let validated_letter = validate_convert_request(device, action, drive_letter.as_deref())?;
 
     convert_partition_or_disk_os(device, action, validated_letter)
 }
@@ -1918,7 +1941,7 @@ Initialize-Disk -Number $diskNum -PartitionStyle $style
             Ok(OperationResult {
                 success: true,
                 device_id: device.id.clone(),
-                summary: format!("Converted {} partition table to {style}", device.name),
+                summary: format!("Erased {} and initialized it as {style}", device.name),
                 details: format!("Initialized disk {disk_number} ({}) as {style}", device.id),
                 used_wsl_bridge: false,
             })
@@ -1990,7 +2013,7 @@ fn convert_partition_or_disk_os(
             Ok(OperationResult {
                 success: true,
                 device_id: device.id.clone(),
-                summary: format!("Converted {} to GPT", device.name),
+                summary: format!("Erased {} and initialized it as GPT", device.name),
                 details: out,
                 used_wsl_bridge: false,
             })
@@ -2000,7 +2023,7 @@ fn convert_partition_or_disk_os(
             Ok(OperationResult {
                 success: true,
                 device_id: device.id.clone(),
-                summary: format!("Converted {} to MBR", device.name),
+                summary: format!("Erased {} and initialized it as MBR", device.name),
                 details: out,
                 used_wsl_bridge: false,
             })
@@ -2044,7 +2067,7 @@ fn convert_partition_or_disk_os(
             Ok(OperationResult {
                 success: true,
                 device_id: device.id.clone(),
-                summary: format!("Converted {} to {map_name}", device.name),
+                summary: format!("Erased {} and initialized it as {map_name}", device.name),
                 details: out,
                 used_wsl_bridge: false,
             })
@@ -2276,6 +2299,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: vec!["E:\\".into()],
+            stable_id: None,
         }
     }
 
@@ -2289,6 +2313,42 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
+        }
+    }
+
+    #[test]
+    fn validate_convert_request_guards_system_disk_and_letter_ownership() {
+        let actions = [
+            ConvertAction::ToGpt,
+            ConvertAction::ToMbr,
+            ConvertAction::RebuildMbr,
+            ConvertAction::Fat32ToNtfs,
+        ];
+        let usb = non_system_disk(r"\\.\PhysicalDrive2", 256 * 1024 * 1024);
+        for action in actions {
+            assert!(
+                validate_convert_request(&system_disk(), action, Some("C"))
+                    .unwrap_err()
+                    .contains("Refusing destructive operation")
+            );
+            assert!(
+                convert_partition_or_disk(&system_disk(), action, None)
+                    .unwrap_err()
+                    .contains("Refusing destructive operation")
+            );
+        }
+        for action in [ConvertAction::RebuildMbr, ConvertAction::Fat32ToNtfs] {
+            assert_eq!(
+                validate_convert_request(&usb, action, Some("e")).unwrap(),
+                Some('E')
+            );
+            assert_eq!(validate_convert_request(&usb, action, None).unwrap(), None);
+            assert!(
+                validate_convert_request(&usb, action, Some("C"))
+                    .unwrap_err()
+                    .contains("not on the selected disk")
+            );
         }
     }
 

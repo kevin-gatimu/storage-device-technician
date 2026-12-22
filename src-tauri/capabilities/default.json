@@ -5,7 +5,11 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-progress-bar",
+    "core:window:allow-request-user-attention",
     "opener:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
     "updater:default",
     "process:allow-restart"
   ]

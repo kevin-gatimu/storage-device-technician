@@ -1,11 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
+import { wipeReportModel, type ReportModel } from "../utils/reportExport";
+import { ALL_FILES, PathField } from "./PathField";
+import { ReportExport } from "./ReportExport";
+
+const BACKUP_FILTERS = [
+  { name: "Soft-clean backup", extensions: ["bin"] },
+  ALL_FILES,
+];
 
 export type WipeMode = "zeroFill" | "randomFill" | "nistClear" | "softClean";
 
@@ -130,7 +144,7 @@ function getWipeDisabledReason(
     return "Blocked: wiping or clearing partition metadata cannot run on a system disk.";
   }
   if (!isTargetArmed) {
-    return "Arm the target device above before running any wipe operation.";
+    return "Unlock the disk above before running any wipe operation.";
   }
   if (mode === "softClean" && backupPath.trim().length === 0) {
     return "Enter a backup file path for MBR/GPT and boot sectors before running Reversible Soft Clean.";
@@ -154,7 +168,7 @@ function getRestoreDisabledReason(
     return "Blocked: restoring boot/partition metadata cannot run on a system disk.";
   }
   if (!isTargetArmed) {
-    return "Arm the target device above before restoring a soft-clean backup.";
+    return "Unlock the disk above before restoring a soft-clean backup.";
   }
   if (restoreBackupPath.trim().length === 0) {
     return "Enter the path to a soft-clean backup file to restore.";
@@ -190,8 +204,11 @@ export function WipePanel({
   const [report, setReport] = useState<WipeReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [exportModel, setExportModel] = useState<ReportModel | null>(null);
+
   const mountedRef = useRef<boolean>(true);
   const activeRunIdRef = useRef<number>(0);
+  const jobIdRef = useRef<string | null>(null);
   const isRunningRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -206,16 +223,26 @@ export function WipePanel({
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+
   useEffect(() => {
-    if (!isRunningRef.current) {
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
+      setExportModel(null);
       setProgress(null);
       setReport(null);
       setError(null);
       setIsCancelling(false);
-      setConfirmWipe(false);
-      setConfirmRestore(false);
     }
-  }, [selectedDevice?.id]);
+  }, [deviceKey]);
+
+  // Confirmations never carry over to another disk, even while a job runs.
+  useEffect(() => {
+    setConfirmWipe(false);
+    setConfirmRestore(false);
+  }, [deviceKey]);
 
   useEffect(() => {
     if (!isTargetArmed) {
@@ -275,6 +302,8 @@ export function WipePanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setActiveAction("wipe");
@@ -282,6 +311,9 @@ export function WipePanel({
     setIsCancelling(false);
     setError(null);
     setReport(null);
+    setExportModel(null);
+    const run = { device: selectedDevice, startedAt: new Date() };
+    const backupTarget = mode === "softClean" ? trimmedBackupPath : null;
     setProgress({
       phase: mode === "softClean" ? "backingUp" : "wiping",
       percent: 0,
@@ -300,6 +332,7 @@ export function WipePanel({
 
     try {
       const result = await invoke<WipeReport>("start_wipe_device", {
+        jobId,
         device: selectedDevice,
         mode,
         backupPath: mode === "softClean" ? trimmedBackupPath : null,
@@ -309,6 +342,9 @@ export function WipePanel({
         return;
       }
       setReport(result);
+      setExportModel(
+        wipeReportModel(run, "wipe", mode, backupTarget, result, null),
+      );
       setConfirmWipe(false);
       if (result.backupPath && !result.cancelled) {
         setRestoreBackupPath((prev) =>
@@ -322,15 +358,19 @@ export function WipePanel({
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return;
       }
-      setError(
-        formatErrorMessage(
-          err,
-          "Wipe operation failed. Check device lock state, backup path, and elevation status.",
-        ),
+      const message = formatErrorMessage(
+        err,
+        "Wipe operation failed. Check device lock state, backup path, and elevation status.",
+      );
+      setError(message);
+      setExportModel(
+        wipeReportModel(run, "wipe", mode, backupTarget, null, message),
       );
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setActiveAction(null);
@@ -361,6 +401,9 @@ export function WipePanel({
     setError(null);
     setReport(null);
     setProgress(null);
+    setExportModel(null);
+    const run = { device: selectedDevice, startedAt: new Date() };
+    const restoreFrom = trimmedRestoreBackupPath;
 
     try {
       const result = await invoke<WipeReport>("restore_soft_clean", {
@@ -371,6 +414,9 @@ export function WipePanel({
         return;
       }
       setReport(result);
+      setExportModel(
+        wipeReportModel(run, "restore", "softClean", restoreFrom, result, null),
+      );
       setConfirmRestore(false);
       if (!result.cancelled) {
         onOperationComplete?.();
@@ -379,11 +425,13 @@ export function WipePanel({
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return;
       }
-      setError(
-        formatErrorMessage(
-          err,
-          "Soft-clean restore failed. Verify the backup file exists and matches the target device.",
-        ),
+      const message = formatErrorMessage(
+        err,
+        "Soft-clean restore failed. Verify the backup file exists and matches the target device.",
+      );
+      setError(message);
+      setExportModel(
+        wipeReportModel(run, "restore", "softClean", restoreFrom, null, message),
       );
     } finally {
       if (activeRunIdRef.current === runId) {
@@ -401,14 +449,22 @@ export function WipePanel({
     if (!isRunning || activeAction !== "wipe" || isCancelling) {
       return;
     }
+    const jobId = jobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancelling(true);
+    setError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_wipe_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancelling(false);
-        setError(formatErrorMessage(err, "Unable to cancel wipe operation."));
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && jobIdRef.current === jobId) {
+      setIsCancelling(false);
+      setError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
@@ -442,7 +498,7 @@ export function WipePanel({
       <section className="panel" aria-label="Low-Level Wipe & Soft Clean">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h3>Sanitization Mode &amp; Execution</h3>
+            <h3>Erase settings</h3>
             <span className="badge badge-neutral">
               {selectedModeMeta.label}
             </span>
@@ -456,32 +512,6 @@ export function WipePanel({
             )}
           </div>
 
-          <div className="verify-actions">
-            {isRunning && activeAction === "wipe" && (
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => void handleCancel()}
-                disabled={isCancelling}
-              >
-                {isCancelling ? "Cancelling..." : "Cancel"}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-danger"
-              disabled={!canStartWipe}
-              onClick={() => void handleStartWipe()}
-            >
-              {isRunning && activeAction === "wipe"
-                ? mode === "softClean"
-                  ? "Soft Cleaning..."
-                  : "Wiping..."
-                : mode === "softClean"
-                  ? "Run Soft Clean"
-                  : "Start Wipe"}
-            </button>
-          </div>
         </div>
 
         <div className="form-section">
@@ -535,14 +565,16 @@ export function WipePanel({
             <label className="preset-label" htmlFor="soft-clean-backup-path">
               Metadata Backup File Path (Required for Soft Clean)
             </label>
-            <input
+            <PathField
               id="soft-clean-backup-path"
-              type="text"
-              className="text-input mono"
+              kind="saveFile"
+              browseLabel="Browse for metadata backup destination"
+              filters={BACKUP_FILTERS}
+              defaultName="soft-clean-backup.bin"
               placeholder="e.g. D:\backups\drive-mbr-gpt.bin or /tmp/drive-header.bin"
               value={backupPath}
               disabled={isRunning}
-              onChange={(e) => setBackupPath(e.target.value)}
+              onChange={setBackupPath}
             />
             <span className="muted field-help">
               MBR/GPT partition table and boot sectors are written and verified
@@ -579,11 +611,37 @@ export function WipePanel({
           </span>
         </label>
 
-        {wipeDisabledReason && (
-          <p className="muted verify-hint" role="status">
-            {wipeDisabledReason}
-          </p>
-        )}
+        <div className="action-bar">
+          {isRunning && activeAction === "wipe" && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => void handleCancel()}
+              disabled={isCancelling}
+            >
+              {isCancelling ? "Cancelling..." : "Cancel"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-danger"
+            disabled={!canStartWipe}
+            onClick={() => void handleStartWipe()}
+          >
+            {isRunning && activeAction === "wipe"
+              ? mode === "softClean"
+                ? "Soft Cleaning..."
+                : "Wiping..."
+              : mode === "softClean"
+                ? "Run Soft Clean"
+                : "Start Wipe"}
+          </button>
+          {wipeDisabledReason && (
+            <p className="muted verify-hint" role="status">
+              {wipeDisabledReason}
+            </p>
+          )}
+        </div>
 
         {error && (
           <div className="banner banner-error" role="alert">
@@ -603,6 +661,8 @@ export function WipePanel({
           />
         )}
 
+        {exportModel && !isRunning && <ReportExport model={exportModel} />}
+
         {showWipeTelemetry && (
           <div className="verify-telemetry" aria-live="polite">
             <div className="progress-block">
@@ -612,9 +672,7 @@ export function WipePanel({
                     ? `${PHASE_LABELS[displayPhase]} progress`
                     : "Progress"}
                 </span>
-                <span className="progress-percent">
-                  {displayPercent.toFixed(1)}%
-                </span>
+                <ProgressPercent value={displayPercent} running={isRunning} />
               </div>
               <div
                 className="progress-track"
@@ -670,24 +728,14 @@ export function WipePanel({
       <section className="panel" aria-label="Restore from Soft-Clean Backup">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h3>Restore from Soft-Clean Backup</h3>
+            <h3>Undo a soft clean</h3>
             <span className="badge badge-neutral">Undo Soft Clean</span>
           </div>
 
-          <button
-            type="button"
-            className="btn-armed"
-            disabled={!canRestoreSoftClean}
-            onClick={() => void handleRestoreSoftClean()}
-          >
-            {isRunning && activeAction === "restore"
-              ? "Restoring Backup..."
-              : "Restore Soft-Clean Backup"}
-          </button>
         </div>
 
         <p className="muted">
-          Restore previously backed-up MBR/GPT and boot sectors onto an armed
+          Restore previously backed-up MBR/GPT and boot sectors onto an unlocked
           non-system device to recover its partition layout after a soft clean.
         </p>
 
@@ -695,14 +743,15 @@ export function WipePanel({
           <label className="preset-label" htmlFor="soft-clean-restore-path">
             Soft-Clean Backup File Path
           </label>
-          <input
+          <PathField
             id="soft-clean-restore-path"
-            type="text"
-            className="text-input mono"
+            kind="openFile"
+            browseLabel="Browse for soft-clean backup to restore"
+            filters={BACKUP_FILTERS}
             placeholder="e.g. D:\backups\drive-mbr-gpt.bin or /tmp/drive-header.bin"
             value={restoreBackupPath}
             disabled={isRunning}
-            onChange={(e) => setRestoreBackupPath(e.target.value)}
+            onChange={setRestoreBackupPath}
           />
         </div>
 
@@ -724,11 +773,23 @@ export function WipePanel({
           </span>
         </label>
 
-        {restoreDisabledReason && (
-          <p className="muted verify-hint" role="status">
-            {restoreDisabledReason}
-          </p>
-        )}
+        <div className="action-bar">
+          <button
+            type="button"
+            className="btn-danger"
+            disabled={!canRestoreSoftClean}
+            onClick={() => void handleRestoreSoftClean()}
+          >
+            {isRunning && activeAction === "restore"
+              ? "Restoring Backup..."
+              : "Restore Soft-Clean Backup"}
+          </button>
+          {restoreDisabledReason && (
+            <p className="muted verify-hint" role="status">
+              {restoreDisabledReason}
+            </p>
+          )}
+        </div>
       </section>
     </div>
   );

@@ -429,6 +429,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         };
         let err = WslAttachedDisk::attach(&sys_disk).err().unwrap();
         assert!(err.contains("Refusing destructive operation"));

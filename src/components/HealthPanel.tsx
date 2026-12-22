@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
 import { formatErrorMessage } from "../utils/format";
+import { healthReportModel, type ReportModel } from "../utils/reportExport";
+import { ReportExport } from "./ReportExport";
 
 export type HealthStatus = "healthy" | "warning" | "critical" | "unknown";
 
@@ -31,6 +34,7 @@ export interface DeviceHealthReport {
   firmwareVersion: string | null;
   serialNumber: string | null;
   smartSupported: boolean;
+  smartctlAvailable: boolean;
   attributes: SmartAttribute[];
   usbInfo: UsbControllerInfo | null;
   summary: string;
@@ -90,13 +94,16 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
   const [isInspecting, setIsInspecting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [exportModel, setExportModel] = useState<ReportModel | null>(null);
+
   const mountedRef = useRef<boolean>(true);
   const inspectSeqRef = useRef<number>(0);
-  const selectedDeviceIdRef = useRef<string | null>(
-    selectedDevice?.id ?? null,
-  );
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+  const selectedDeviceKeyRef = useRef<string | null>(deviceKey);
 
-  selectedDeviceIdRef.current = selectedDevice?.id ?? null;
+  selectedDeviceKeyRef.current = deviceKey;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -109,6 +116,8 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
     const seq = ++inspectSeqRef.current;
     setIsInspecting(true);
     setError(null);
+    setExportModel(null);
+    const run = { device, startedAt: new Date() };
 
     try {
       const result = await invoke<DeviceHealthReport>("inspect_device_health", {
@@ -117,26 +126,27 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
       if (
         !mountedRef.current ||
         inspectSeqRef.current !== seq ||
-        selectedDeviceIdRef.current !== device.id
+        selectedDeviceKeyRef.current !== deviceIdentityKey(device)
       ) {
         return;
       }
       setReport(result);
+      setExportModel(healthReportModel(run, result, null));
     } catch (err) {
       if (
         !mountedRef.current ||
         inspectSeqRef.current !== seq ||
-        selectedDeviceIdRef.current !== device.id
+        selectedDeviceKeyRef.current !== deviceIdentityKey(device)
       ) {
         return;
       }
       setReport(null);
-      setError(
-        formatErrorMessage(
-          err,
-          "Unable to inspect S.M.A.R.T. health or USB controller telemetry.",
-        ),
+      const message = formatErrorMessage(
+        err,
+        "Unable to inspect S.M.A.R.T. health or USB controller telemetry.",
       );
+      setError(message);
+      setExportModel(healthReportModel(run, null, message));
     } finally {
       if (mountedRef.current && inspectSeqRef.current === seq) {
         setIsInspecting(false);
@@ -154,7 +164,7 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
       inspectSeqRef.current += 1;
       setIsInspecting(false);
     }
-  }, [selectedDevice?.id, inspectDeviceHealth]);
+  }, [deviceKey, inspectDeviceHealth]);
 
   const wearClamped =
     report && report.wearPercent !== null
@@ -166,7 +176,7 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
       <section className="panel" aria-label="S.M.A.R.T. & USB Inspector">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h3>Drive Health &amp; Telemetry</h3>
+            <h3>Health report</h3>
             {report && (
               <>
                 <span
@@ -229,6 +239,22 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
                 <div className="banner-body">
                   <strong>Health inspection failed</strong>
                   <p>{error}</p>
+                </div>
+              </div>
+            )}
+
+            {exportModel && !isInspecting && (
+              <ReportExport model={exportModel} />
+            )}
+
+            {report && !report.smartctlAvailable && (
+              <div className="banner banner-info" role="status">
+                <div className="banner-body">
+                  <strong>smartctl isn't installed</strong>
+                  <p>
+                    Detailed SMART attributes may be missing. Basic data from
+                    the operating system is shown.
+                  </p>
                 </div>
               </div>
             )}
@@ -379,7 +405,7 @@ export function HealthPanel({ selectedDevice }: HealthPanelProps) {
         <section className="panel" aria-label="USB Controller Inspector">
           <div className="panel-header">
             <div className="panel-title-group">
-              <h3>USB Controller Inspector</h3>
+              <h3>USB controller</h3>
               {report.usbInfo.usbSpeed && (
                 <span className="badge badge-removable">
                   {report.usbInfo.usbSpeed}

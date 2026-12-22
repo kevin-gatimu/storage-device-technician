@@ -1,13 +1,54 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
+import { ALL_FILES, PathField } from "./PathField";
 
-export type RecoveryPhase = "scanning" | "complete" | "cancelled";
+const REPAIR_EXTENSIONS = [
+  "jpg",
+  "jpeg",
+  "png",
+  "gif",
+  "mp4",
+  "mov",
+  "pdf",
+  "zip",
+  "docx",
+  "xlsx",
+  "pptx",
+];
+
+const REPAIR_FILTERS = [
+  { name: "Repairable files", extensions: REPAIR_EXTENSIONS },
+  ALL_FILES,
+];
+
+// Offers the input file's own type first for the repaired copy.
+function repairOutputFilters(inputPath: string) {
+  const extension = /\.([A-Za-z0-9]+)$/.exec(inputPath)?.[1];
+  return extension
+    ? [
+        { name: `${extension.toUpperCase()} file`, extensions: [extension] },
+        ALL_FILES,
+      ]
+    : REPAIR_FILTERS;
+}
+
+export type RecoveryPhase =
+  | "scanning"
+  | "extracting"
+  | "complete"
+  | "cancelled";
 
 export type RecoveryCategoryId =
   | "all"
@@ -16,7 +57,8 @@ export type RecoveryCategoryId =
   | "audio"
   | "document"
   | "archive"
-  | "database";
+  | "database"
+  | "other";
 
 export type RecoveryStudioTab =
   | "deep-scan"
@@ -32,6 +74,11 @@ export interface RecoverableFile {
   offsetBytes: number;
   sizeBytes: number;
   confidence: string;
+  name?: string;
+  folder?: string;
+  // Where the contents lie. Passed back unchanged when previewing or recovering.
+  extents?: { offsetBytes: number | null; lengthBytes: number }[];
+  inlineData?: number[];
 }
 
 export interface RecycleBinItem {
@@ -88,6 +135,8 @@ export interface RecoveryScanReport {
   files: RecoverableFile[];
   elapsedMs: number;
   cancelled: boolean;
+  limitReached: boolean;
+  unreadableBytes: number;
   summary: string;
 }
 
@@ -96,6 +145,10 @@ export interface RecoveryExtractReport {
   recoveredCount: number;
   totalBytesRecovered: number;
   savedPaths: string[];
+  // The remaining fields are only reported for files recovered from a disk.
+  failed?: string[];
+  unreadableBytes?: number;
+  cancelled?: boolean;
   summary: string;
 }
 
@@ -108,7 +161,7 @@ interface FileFormatOption {
   id: string;
   label: string;
   ext: string;
-  category: Exclude<RecoveryCategoryId, "all">;
+  category: Exclude<RecoveryCategoryId, "all" | "other">;
 }
 
 interface CategoryPillMeta {
@@ -168,23 +221,23 @@ interface NormalizedLostPartitionResult {
 const STUDIO_TABS: readonly StudioTabMeta[] = [
   {
     id: "deep-scan",
-    title: "Deep Scan & Preview",
-    subtitle: "Deleted, formatted & RAW carving",
+    title: "Deleted files",
+    subtitle: "Find and recover files from a disk",
   },
   {
     id: "recycle-bin",
-    title: "Recycle Bin / Trash",
-    subtitle: "Metadata-tracked deleted items",
+    title: "Recycle Bin",
+    subtitle: "Restore items still in the bin",
   },
   {
     id: "lost-partitions",
-    title: "Lost Partitions",
-    subtitle: "Orphaned NTFS, FAT32, exFAT, ext4",
+    title: "Lost partitions",
+    subtitle: "Find partitions that disappeared",
   },
   {
     id: "file-repair",
-    title: "File Repair Studio",
-    subtitle: "Fix corrupt photos, videos & docs",
+    title: "Repair a file",
+    subtitle: "Fix damaged photos, videos and documents",
   },
 ];
 
@@ -198,6 +251,12 @@ const CATEGORY_PILLS: readonly CategoryPillMeta[] = [
   { id: "database", label: "Database" },
 ];
 
+// Only files found by name can be of a type the app does not know.
+const RESULT_CATEGORY_PILLS: readonly CategoryPillMeta[] = [
+  ...CATEGORY_PILLS,
+  { id: "other", label: "Other" },
+];
+
 const FILE_TYPE_OPTIONS: readonly FileFormatOption[] = [
   { id: "jpeg", label: "JPEG", ext: ".jpg", category: "photo" },
   { id: "png", label: "PNG", ext: ".png", category: "photo" },
@@ -205,6 +264,7 @@ const FILE_TYPE_OPTIONS: readonly FileFormatOption[] = [
   { id: "webp", label: "WebP", ext: ".webp", category: "photo" },
   { id: "bmp", label: "BMP", ext: ".bmp", category: "photo" },
   { id: "tiff", label: "TIFF", ext: ".tiff", category: "photo" },
+  { id: "heic", label: "HEIC", ext: ".heic", category: "photo" },
   { id: "mp4", label: "MP4", ext: ".mp4", category: "video" },
   { id: "mov", label: "MOV", ext: ".mov", category: "video" },
   { id: "avi", label: "AVI", ext: ".avi", category: "video" },
@@ -212,6 +272,7 @@ const FILE_TYPE_OPTIONS: readonly FileFormatOption[] = [
   { id: "mp3", label: "MP3", ext: ".mp3", category: "audio" },
   { id: "wav", label: "WAV", ext: ".wav", category: "audio" },
   { id: "flac", label: "FLAC", ext: ".flac", category: "audio" },
+  { id: "m4a", label: "M4A", ext: ".m4a", category: "audio" },
   { id: "pdf", label: "PDF", ext: ".pdf", category: "document" },
   { id: "docx", label: "DOCX", ext: ".docx", category: "document" },
   { id: "xlsx", label: "XLSX", ext: ".xlsx", category: "document" },
@@ -227,16 +288,22 @@ const FORMAT_CATEGORY_MAP: Record<string, Exclude<RecoveryCategoryId, "all">> =
     FILE_TYPE_OPTIONS.map((option) => [option.id, option.category]),
   );
 
-const MAX_RESULTS_OPTIONS = [100, 250, 500, 1000] as const;
+const MAX_RESULTS_OPTIONS = [1000, 10_000, 50_000] as const;
+
+// Rows drawn at a time; a table with thousands of rows makes the window slow.
+const ROWS_PER_PAGE = 200;
+const MAX_LISTED_PATHS = 100;
 
 const PHASE_LABELS: Record<RecoveryPhase, string> = {
   scanning: "Scanning",
+  extracting: "Recovering",
   complete: "Complete",
   cancelled: "Cancelled",
 };
 
 const PHASE_BADGE_CLASSES: Record<RecoveryPhase, string> = {
   scanning: "phase-badge-reading",
+  extracting: "phase-badge-reading",
   complete: "phase-badge-complete",
   cancelled: "phase-badge-cancelled",
 };
@@ -291,11 +358,23 @@ function getConfidenceBadgeClass(confidence: string): string {
 }
 
 function formatConfidenceLabel(confidence: string): string {
-  const trimmed = confidence.trim();
-  if (!trimmed) {
-    return "Unknown";
+  switch (confidence.trim().toLowerCase()) {
+    case "high":
+      return "Good";
+    case "medium":
+      return "May be damaged";
+    case "low":
+      return "Probably damaged";
+    default:
+      return "Unknown";
   }
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
+}
+
+function getFileLabel(file: RecoverableFile): string {
+  return (
+    file.name ??
+    `${file.fileType.toUpperCase()} at ${formatOffsetHex(file.offsetBytes)}`
+  );
 }
 
 function normalizeCategory(
@@ -321,11 +400,14 @@ function normalizeCategory(
   if (cat === "database" || cat === "db") {
     return "database";
   }
+  if (cat === "other") {
+    return "other";
+  }
   return FORMAT_CATEGORY_MAP[fileType.trim().toLowerCase()] ?? "document";
 }
 
 function getCategoryLabel(cat: Exclude<RecoveryCategoryId, "all">): string {
-  const match = CATEGORY_PILLS.find((pill) => pill.id === cat);
+  const match = RESULT_CATEGORY_PILLS.find((pill) => pill.id === cat);
   return match ? match.label : cat;
 }
 
@@ -471,13 +553,17 @@ export function RecoveryPanel({
 }: RecoveryPanelProps) {
   const [activeTab, setActiveTab] = useState<RecoveryStudioTab>("deep-scan");
 
-  // Tab 1: Deep Scan & Preview state
+  // Tab 1: Deleted files state
+  const [searchByName, setSearchByName] = useState<boolean>(true);
+  const [visibleRows, setVisibleRows] = useState<number>(ROWS_PER_PAGE);
+  const [extractProgress, setExtractProgress] =
+    useState<RecoveryProgressEvent | null>(null);
   const [scanCategoryTab, setScanCategoryTab] =
     useState<RecoveryCategoryId>("all");
   const [selectedTypes, setSelectedTypes] = useState<string[]>(() =>
     FILE_TYPE_OPTIONS.map((opt) => opt.id),
   );
-  const [maxResults, setMaxResults] = useState<number>(500);
+  const [maxResults, setMaxResults] = useState<number>(10_000);
   const [outputDir, setOutputDir] = useState<string>("");
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
@@ -492,6 +578,7 @@ export function RecoveryPanel({
   const [resultCategoryFilter, setResultCategoryFilter] =
     useState<RecoveryCategoryId>("all");
   const [resultSearchQuery, setResultSearchQuery] = useState<string>("");
+  const [scanDeviceKey, setScanDeviceKey] = useState<string | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [extractError, setExtractError] = useState<string | null>(null);
 
@@ -535,6 +622,9 @@ export function RecoveryPanel({
     useState<LostPartitionProgressPayload | null>(null);
   const [partitionScanResult, setPartitionScanResult] =
     useState<NormalizedLostPartitionResult | null>(null);
+  const [partitionScanDeviceKey, setPartitionScanDeviceKey] = useState<
+    string | null
+  >(null);
   const [partitionScanError, setPartitionScanError] = useState<string | null>(
     null,
   );
@@ -550,6 +640,8 @@ export function RecoveryPanel({
 
   const mountedRef = useRef<boolean>(true);
   const activeRunIdRef = useRef<number>(0);
+  const scanJobIdRef = useRef<string | null>(null);
+  const partitionJobIdRef = useRef<string | null>(null);
   const previewRunIdRef = useRef<number>(0);
   const isBusyRef = useRef<boolean>(false);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
@@ -576,9 +668,22 @@ export function RecoveryPanel({
     onRunningChange?.(isBusy);
   }, [isBusy, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+  // A scan can finish after the selection moved on; its results stay visible
+  // but must never be previewed or recovered against another disk.
+  const scanMatchesDevice = scanDeviceKey === deviceKey;
+
   useEffect(() => {
-    if (!isBusyRef.current) {
-      previewRunIdRef.current += 1;
+    previewRunIdRef.current += 1;
+    setPreviewTarget(null);
+    setPreviewData(null);
+    setPreviewError(null);
+    setIsPreviewLoading(false);
+
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isBusyRef.current && deviceKey !== null) {
       setProgress(null);
       setScanReport(null);
       setExtractReport(null);
@@ -586,16 +691,12 @@ export function RecoveryPanel({
       setScanError(null);
       setExtractError(null);
       setIsCancelling(false);
-      setPreviewTarget(null);
-      setPreviewData(null);
-      setPreviewError(null);
-      setIsPreviewLoading(false);
       setPartitionProgress(null);
       setPartitionScanResult(null);
       setPartitionScanError(null);
       setIsCancellingPartitions(false);
     }
-  }, [selectedDevice?.id]);
+  }, [deviceKey]);
 
   const visibleFormatOptions = useMemo(() => {
     if (scanCategoryTab === "all") {
@@ -615,6 +716,7 @@ export function RecoveryPanel({
       document: 0,
       archive: 0,
       database: 0,
+      other: 0,
     };
     for (const file of carvedFiles) {
       const cat = normalizeCategory(file.category, file.fileType);
@@ -635,16 +737,22 @@ export function RecoveryPanel({
       }
       const hex = formatOffsetHex(file.offsetBytes).toLowerCase();
       return (
+        Boolean(file.name?.toLowerCase().includes(query)) ||
+        Boolean(file.folder?.toLowerCase().includes(query)) ||
         file.fileType.toLowerCase().includes(query) ||
         file.extension.toLowerCase().includes(query) ||
         file.id.toLowerCase().includes(query) ||
         cat.includes(query) ||
-        file.confidence.toLowerCase().includes(query) ||
+        formatConfidenceLabel(file.confidence).toLowerCase().includes(query) ||
         hex.includes(query) ||
         String(file.offsetBytes).includes(query)
       );
     });
   }, [carvedFiles, resultCategoryFilter, resultSearchQuery]);
+
+  useEffect(() => {
+    setVisibleRows(ROWS_PER_PAGE);
+  }, [filteredCarvedFiles]);
 
   const allVisibleFilesSelected =
     filteredCarvedFiles.length > 0 &&
@@ -777,17 +885,24 @@ export function RecoveryPanel({
   };
 
   const handleStartScan = async () => {
-    if (!selectedDevice || isBusy || selectedTypes.length === 0) {
+    if (
+      !selectedDevice ||
+      isBusy ||
+      (!searchByName && selectedTypes.length === 0)
+    ) {
       return;
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    scanJobIdRef.current = jobId;
     previewRunIdRef.current += 1;
     isBusyRef.current = true;
     setIsScanning(true);
     setIsCancelling(false);
     setScanError(null);
     setExtractError(null);
+    setScanDeviceKey(deviceKey);
     setScanReport(null);
     setExtractReport(null);
     setSelectedFileIds(new Set());
@@ -815,7 +930,9 @@ export function RecoveryPanel({
 
     try {
       const report = await invoke<RecoveryScanReport>("scan_deleted_files", {
+        jobId,
         device: selectedDevice,
+        byName: searchByName,
         fileTypes: selectedTypes,
         maxResults,
         onEvent: channel,
@@ -837,6 +954,8 @@ export function RecoveryPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isBusyRef.current = false;
+        scanJobIdRef.current = null;
+        setScanError(clearCancelNotice);
         if (mountedRef.current) {
           setIsScanning(false);
           setIsCancelling(false);
@@ -845,25 +964,33 @@ export function RecoveryPanel({
     }
   };
 
+  // Cancels the scan or the recovery, whichever is running.
   const handleCancelScan = async () => {
-    if (!isScanning || isCancelling) {
+    if ((!isScanning && !isExtracting) || isCancelling) {
       return;
     }
+    const jobId = scanJobIdRef.current;
+    if (!jobId) {
+      return;
+    }
+    const setError = isExtracting ? setExtractError : setScanError;
     setIsCancelling(true);
+    setError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_recovery_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancelling(false);
-        setScanError(
-          formatErrorMessage(err, "Unable to cancel recovery scan."),
-        );
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && scanJobIdRef.current === jobId) {
+      setIsCancelling(false);
+      setError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
   const handlePreviewFile = async (file: RecoverableFile) => {
-    if (!selectedDevice || isBusy) {
+    if (!selectedDevice || isBusy || !scanMatchesDevice) {
       return;
     }
     const reqId = ++previewRunIdRef.current;
@@ -890,7 +1017,7 @@ export function RecoveryPanel({
       setPreviewError(
         formatErrorMessage(
           err,
-          "Unable to generate inline preview for this carved candidate.",
+          "Unable to generate inline preview for this file.",
         ),
       );
     } finally {
@@ -919,6 +1046,7 @@ export function RecoveryPanel({
     if (
       !selectedDevice ||
       isBusy ||
+      !scanMatchesDevice ||
       selectedItems.length === 0 ||
       trimmedOutputDir.length === 0 ||
       outputPathOnSourceDevice
@@ -927,10 +1055,21 @@ export function RecoveryPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    scanJobIdRef.current = jobId;
     isBusyRef.current = true;
     setIsExtracting(true);
+    setIsCancelling(false);
     setExtractError(null);
     setExtractReport(null);
+    setExtractProgress(null);
+
+    const channel = new Channel<RecoveryProgressEvent>();
+    channel.onmessage = (event) => {
+      if (mountedRef.current && activeRunIdRef.current === runId) {
+        setExtractProgress(event);
+      }
+    };
 
     try {
       const report = await invoke<RecoveryExtractReport>(
@@ -939,6 +1078,8 @@ export function RecoveryPanel({
           device: selectedDevice,
           items: selectedItems,
           outputDir: trimmedOutputDir,
+          jobId,
+          onEvent: channel,
         },
       );
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
@@ -958,7 +1099,10 @@ export function RecoveryPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isBusyRef.current = false;
+        scanJobIdRef.current = null;
+        setExtractError(clearCancelNotice);
         if (mountedRef.current) {
+          setIsCancelling(false);
           setIsExtracting(false);
         }
       }
@@ -1099,11 +1243,14 @@ export function RecoveryPanel({
       return;
     }
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    partitionJobIdRef.current = jobId;
     isBusyRef.current = true;
     setIsScanningPartitions(true);
     setIsCancellingPartitions(false);
     setPartitionScanError(null);
     setPartitionScanResult(null);
+    setPartitionScanDeviceKey(deviceKey);
     setPartitionProgress({
       phase: "scanning",
       percent: 0,
@@ -1127,6 +1274,7 @@ export function RecoveryPanel({
       const raw = await invoke<LostPartitionScanPayload>(
         "scan_lost_partitions",
         {
+          jobId,
           device: selectedDevice,
           onEvent: channel,
         },
@@ -1150,6 +1298,8 @@ export function RecoveryPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isBusyRef.current = false;
+        partitionJobIdRef.current = null;
+        setPartitionScanError(clearCancelNotice);
         if (mountedRef.current) {
           setIsScanningPartitions(false);
           setIsCancellingPartitions(false);
@@ -1162,16 +1312,22 @@ export function RecoveryPanel({
     if (!isScanningPartitions || isCancellingPartitions) {
       return;
     }
+    const jobId = partitionJobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancellingPartitions(true);
+    setPartitionScanError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_recovery_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancellingPartitions(false);
-        setPartitionScanError(
-          formatErrorMessage(err, "Unable to cancel lost partition scan."),
-        );
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && partitionJobIdRef.current === jobId) {
+      setIsCancellingPartitions(false);
+      setPartitionScanError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
@@ -1235,9 +1391,12 @@ export function RecoveryPanel({
   };
 
   const canScan =
-    Boolean(selectedDevice) && selectedTypes.length > 0 && !isBusy;
+    Boolean(selectedDevice) &&
+    (searchByName || selectedTypes.length > 0) &&
+    !isBusy;
   const canRecover =
     Boolean(selectedDevice) &&
+    scanMatchesDevice &&
     selectedItems.length > 0 &&
     trimmedOutputDir.length > 0 &&
     !outputPathOnSourceDevice &&
@@ -1246,10 +1405,18 @@ export function RecoveryPanel({
   const scanDisabledReason = isBusy
     ? null
     : !selectedDevice
-      ? "Select a source device above to scan for recoverable deleted files."
-      : selectedTypes.length === 0
-        ? "Select at least one file signature type to scan."
+      ? "Choose the disk that held the files above."
+      : !searchByName && selectedTypes.length === 0
+        ? "Choose at least one file type to look for."
         : null;
+
+  const failedFiles = extractReport?.failed ?? [];
+  const extractHasProblems = Boolean(
+    extractReport &&
+      (extractReport.cancelled ||
+        failedFiles.length > 0 ||
+        (extractReport.unreadableBytes ?? 0) > 0),
+  );
 
   const displayPhase: RecoveryPhase | null = scanReport
     ? scanReport.cancelled
@@ -1292,11 +1459,11 @@ export function RecoveryPanel({
 
   return (
     <div className="partition-stack">
-      <section className="panel" aria-label="Data Recovery Wizard & Repair Studio">
+      <section className="panel" aria-label="Recovery tools">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h3>Data Recovery Wizard &amp; Repair Studio</h3>
-            <span className="badge badge-readonly">Non-Destructive</span>
+            <h3>What do you need to recover?</h3>
+            <span className="badge badge-readonly">Only reads the disk</span>
           </div>
           {selectedDevice && (
             <span className="count-pill mono">{selectedDevice.name}</span>
@@ -1343,9 +1510,9 @@ export function RecoveryPanel({
               >
                 <span className="recovery-step-num">1</span>
                 <div>
-                  <strong>Select Signatures</strong>
+                  <strong>Search the disk</strong>
                   <p className="muted">
-                    Choose categories or formats across 21 file signatures
+                    Look for deleted files by name or by content
                   </p>
                 </div>
               </li>
@@ -1360,10 +1527,9 @@ export function RecoveryPanel({
               >
                 <span className="recovery-step-num">2</span>
                 <div>
-                  <strong>Deep Scan &amp; Preview</strong>
+                  <strong>Check what was found</strong>
                   <p className="muted">
-                    Filter carved candidates and inspect image, text, or hex
-                    headers
+                    Search the results and preview files before saving
                   </p>
                 </div>
               </li>
@@ -1374,9 +1540,9 @@ export function RecoveryPanel({
               >
                 <span className="recovery-step-num">3</span>
                 <div>
-                  <strong>Safe Target Recovery</strong>
+                  <strong>Save to another disk</strong>
                   <p className="muted">
-                    Extract selected files onto a separate physical drive
+                    Choose a folder that is not on the scanned disk
                   </p>
                 </div>
               </li>
@@ -1386,7 +1552,7 @@ export function RecoveryPanel({
           <section className="panel" aria-label="Deep Signature Carving Scan">
             <div className="panel-header">
               <div className="panel-title-group">
-                <h3>Step 1 &amp; 2 — Signature Carving Scan</h3>
+                <h3>Search for deleted files</h3>
                 {displayPhase && (
                   <span
                     className={`badge ${PHASE_BADGE_CLASSES[displayPhase]}`}
@@ -1397,26 +1563,6 @@ export function RecoveryPanel({
                 )}
               </div>
 
-              <div className="verify-actions">
-                {isScanning && (
-                  <button
-                    type="button"
-                    className="btn-danger"
-                    onClick={() => void handleCancelScan()}
-                    disabled={isCancelling}
-                  >
-                    {isCancelling ? "Cancelling..." : "Cancel"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!canScan}
-                  onClick={() => void handleStartScan()}
-                >
-                  {isScanning ? "Scanning..." : "Start Deep Scan"}
-                </button>
-              </div>
             </div>
 
             {selectedDevice?.isSystemDisk && (
@@ -1433,15 +1579,45 @@ export function RecoveryPanel({
             )}
 
             <div className="form-section">
+              <div className="preset-group">
+                <span className="preset-label">How to search</span>
+                <div className="preset-options">
+                  {[
+                    { byName: true, label: "By name (minutes)" },
+                    { byName: false, label: "By content (can take hours)" },
+                  ].map((option) => (
+                    <button
+                      key={option.label}
+                      type="button"
+                      aria-pressed={searchByName === option.byName}
+                      className={`preset-btn ${
+                        searchByName === option.byName ? "active" : ""
+                      }`}
+                      disabled={isBusy}
+                      onClick={() => setSearchByName(option.byName)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="muted field-help">
+                  {searchByName
+                    ? "Start here. Finds recently deleted files of any type with their original names and folders, on NTFS, FAT32 and exFAT."
+                    : "Use this when the disk was formatted or damaged, or when searching by name missed the file. Reads the whole disk; original names are lost."}
+                </span>
+              </div>
+
+              {!searchByName && (
+              <>
               <div className="field-label-row">
                 <span className="preset-label">
-                  File Signature Filters ({selectedTypes.length} of{" "}
+                  File types ({selectedTypes.length} of{" "}
                   {FILE_TYPE_OPTIONS.length} selected)
                 </span>
                 <div className="recovery-inline-actions">
                   <button
                     type="button"
-                    className="preset-btn"
+                    className="btn-secondary btn-small"
                     disabled={isBusy}
                     onClick={handleSelectVisibleFormats}
                   >
@@ -1452,16 +1628,16 @@ export function RecoveryPanel({
                   {scanCategoryTab !== "all" && (
                     <button
                       type="button"
-                      className="preset-btn"
+                      className="btn-secondary btn-small"
                       disabled={isBusy}
                       onClick={handleSelectAllFormats}
                     >
-                      Select All 21
+                      Select All {FILE_TYPE_OPTIONS.length}
                     </button>
                   )}
                   <button
                     type="button"
-                    className="preset-btn"
+                    className="btn-secondary btn-small"
                     disabled={isBusy}
                     onClick={handleClearFormats}
                   >
@@ -1533,8 +1709,11 @@ export function RecoveryPanel({
                 })}
               </div>
 
+              </>
+              )}
+
               <div className="preset-group">
-                <span className="preset-label">Max Carved Results</span>
+                <span className="preset-label">Stop after finding</span>
                 <div className="preset-options">
                   {MAX_RESULTS_OPTIONS.map((limit) => (
                     <button
@@ -1546,18 +1725,38 @@ export function RecoveryPanel({
                       disabled={isBusy}
                       onClick={() => setMaxResults(limit)}
                     >
-                      {limit}
+                      {limit.toLocaleString()} files
                     </button>
                   ))}
                 </div>
               </div>
             </div>
 
-            {scanDisabledReason && (
-              <p className="muted verify-hint" role="status">
-                {scanDisabledReason}
-              </p>
-            )}
+            <div className="action-bar">
+              {isScanning && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void handleCancelScan()}
+                  disabled={isCancelling}
+                >
+                  {isCancelling ? "Cancelling..." : "Cancel"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!canScan}
+                onClick={() => void handleStartScan()}
+              >
+                {isScanning ? "Searching..." : "Search for deleted files"}
+              </button>
+              {scanDisabledReason && (
+                <p className="muted verify-hint" role="status">
+                  {scanDisabledReason}
+                </p>
+              )}
+            </div>
 
             {scanError && (
               <div className="banner banner-error" role="alert">
@@ -1568,10 +1767,23 @@ export function RecoveryPanel({
               </div>
             )}
 
+            {scanReport && !scanMatchesDevice && (
+              <div className="banner banner-caution" role="status">
+                <div className="banner-body">
+                  <strong>Results are from another disk</strong>
+                  <p>Scan the selected disk to preview or recover files.</p>
+                </div>
+              </div>
+            )}
+
             {scanReport && (
               <div
                 className={`banner ${
-                  scanReport.cancelled ? "banner-caution" : "banner-success"
+                  scanReport.cancelled ||
+                  scanReport.limitReached ||
+                  scanReport.unreadableBytes > 0
+                    ? "banner-caution"
+                    : "banner-success"
                 } verdict-banner`}
                 role="status"
               >
@@ -1580,12 +1792,25 @@ export function RecoveryPanel({
                     {scanReport.cancelled ? "Scan Cancelled" : "Scan Complete"}
                   </strong>
                   {scanReport.summary && <p>{scanReport.summary}</p>}
+                  {scanReport.limitReached && (
+                    <p>
+                      The search stopped at the limit, so there may be more
+                      files. Raise "Stop after finding" and search again.
+                    </p>
+                  )}
+                  {scanReport.unreadableBytes > 0 && (
+                    <p>
+                      {formatBytes(scanReport.unreadableBytes)} could not be
+                      read and was skipped. This disk may be failing: recover
+                      what you need now, and avoid using it for anything else.
+                    </p>
+                  )}
                   <div className="verdict-metrics">
                     <span>
                       Scanned: <b>{formatBytes(scanReport.scannedBytes)}</b>
                     </span>
                     <span>
-                      Carved Candidates:{" "}
+                      Files found:{" "}
                       <b>{scanReport.files.length.toLocaleString()}</b>
                     </span>
                     <span>
@@ -1605,9 +1830,7 @@ export function RecoveryPanel({
                         ? `${PHASE_LABELS[displayPhase]} progress`
                         : "Scan progress"}
                     </span>
-                    <span className="progress-percent">
-                      {displayPercent.toFixed(1)}%
-                    </span>
+                    <ProgressPercent value={displayPercent} running={isScanning} />
                   </div>
                   <div
                     className="progress-track"
@@ -1663,10 +1886,10 @@ export function RecoveryPanel({
             <section className="panel" aria-label="Carved Files & Preview">
               <div className="panel-header">
                 <div className="panel-title-group">
-                  <h3>Carved Candidates</h3>
+                  <h3>Files found</h3>
                   <span className="count-pill">
-                    {filteredCarvedFiles.length} shown · {selectedItems.length}{" "}
-                    selected
+                    {filteredCarvedFiles.length.toLocaleString()} listed,{" "}
+                    {selectedItems.length.toLocaleString()} selected
                   </span>
                 </div>
               </div>
@@ -1675,8 +1898,9 @@ export function RecoveryPanel({
                 <div className="state-box state-empty">
                   <p>No recoverable files found.</p>
                   <p className="muted">
-                    Try enabling additional signature filters or verify the
-                    source device is not freshly zero-wiped.
+                    {searchByName
+                      ? "Try searching by content. It reads the whole disk and can find files whose names are gone."
+                      : "Try more file types. Files that have been overwritten, and most files on SSDs, cannot be recovered."}
                   </p>
                 </div>
               ) : (
@@ -1687,7 +1911,9 @@ export function RecoveryPanel({
                       role="group"
                       aria-label="Filter scan results by category"
                     >
-                      {CATEGORY_PILLS.map((pill) => {
+                      {RESULT_CATEGORY_PILLS.filter(
+                        (pill) => pill.id !== "other" || categoryCounts.other > 0,
+                      ).map((pill) => {
                         const count = categoryCounts[pill.id];
                         const isActive = resultCategoryFilter === pill.id;
                         return (
@@ -1708,13 +1934,13 @@ export function RecoveryPanel({
 
                     <div className="recovery-search-wrap">
                       <label htmlFor="recovery-search" className="sr-only">
-                        Search carved files
+                        Search found files
                       </label>
                       <input
                         id="recovery-search"
                         type="search"
                         className="text-input"
-                        placeholder="Search type, extension, offset (0x...), confidence..."
+                        placeholder="Search by name, folder or type"
                         value={resultSearchQuery}
                         onChange={(e) => setResultSearchQuery(e.target.value)}
                       />
@@ -1729,10 +1955,9 @@ export function RecoveryPanel({
                     <div className="bench-table-wrap recovery-table-wrap">
                       {filteredCarvedFiles.length === 0 ? (
                         <div className="state-box state-empty">
-                          <p>No carved files match the active filter.</p>
+                          <p>No files match this filter.</p>
                           <p className="muted">
-                            Clear the search box or switch back to the All
-                            category pill.
+                            Clear the search box or choose All.
                           </p>
                         </div>
                       ) : (
@@ -1743,23 +1968,21 @@ export function RecoveryPanel({
                                 <input
                                   ref={selectAllRef}
                                   type="checkbox"
-                                  aria-label="Select all visible carved files"
+                                  aria-label="Select every listed file"
                                   checked={allVisibleFilesSelected}
                                   disabled={isBusy}
                                   onChange={toggleSelectAllVisibleFiles}
                                 />
                               </th>
+                              <th scope="col">File</th>
                               <th scope="col">Type</th>
-                              <th scope="col">Category</th>
-                              <th scope="col">Extension</th>
-                              <th scope="col">Offset</th>
                               <th scope="col">Size</th>
-                              <th scope="col">Confidence</th>
+                              <th scope="col">Condition</th>
                               <th scope="col">Preview</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {filteredCarvedFiles.map((file) => {
+                            {filteredCarvedFiles.slice(0, visibleRows).map((file) => {
                               const isChecked = selectedFileIds.has(file.id);
                               const isPreviewed = previewTarget?.id === file.id;
                               const cat = normalizeCategory(
@@ -1776,7 +1999,7 @@ export function RecoveryPanel({
                                   <td className="recovery-check-col">
                                     <input
                                       type="checkbox"
-                                      aria-label={`Select ${file.fileType} at ${formatOffsetHex(file.offsetBytes)}`}
+                                      aria-label={`Select ${getFileLabel(file)}`}
                                       checked={isChecked}
                                       disabled={isBusy}
                                       onChange={() =>
@@ -1784,24 +2007,23 @@ export function RecoveryPanel({
                                       }
                                     />
                                   </td>
-                                  <td>
-                                    <span className="badge badge-removable">
-                                      {file.fileType.toUpperCase()}
-                                    </span>
+                                  <td className="recovery-file-cell">
+                                    {getFileLabel(file)}
+                                    {file.folder && (
+                                      <span className="muted">
+                                        {file.folder}
+                                      </span>
+                                    )}
                                   </td>
                                   <td>
-                                    <span className="badge badge-neutral">
-                                      {getCategoryLabel(cat)}
-                                    </span>
-                                  </td>
-                                  <td className="mono">{file.extension}</td>
-                                  <td className="mono tabular-nums">
-                                    {formatOffsetHex(file.offsetBytes)}
+                                    {cat === "other"
+                                      ? file.extension.toUpperCase() || "File"
+                                      : file.fileType.toUpperCase()}
                                   </td>
                                   <td className="tabular-nums">
                                     {formatBytes(file.sizeBytes)}
                                   </td>
-                                  <td>
+                                  <td className="recovery-condition-cell">
                                     <span
                                       className={`badge ${getConfidenceBadgeClass(
                                         file.confidence,
@@ -1815,10 +2037,10 @@ export function RecoveryPanel({
                                       type="button"
                                       className={
                                         isPreviewed
-                                          ? "btn-armed recovery-preview-btn"
+                                          ? "btn-secondary is-active recovery-preview-btn"
                                           : "btn-secondary recovery-preview-btn"
                                       }
-                                      disabled={isBusy}
+                                      disabled={isBusy || !scanMatchesDevice}
                                       onClick={() =>
                                         void handlePreviewFile(file)
                                       }
@@ -1836,6 +2058,23 @@ export function RecoveryPanel({
                           </tbody>
                         </table>
                       )}
+                      {filteredCarvedFiles.length > visibleRows && (
+                        <div className="recovery-more-row">
+                          <span className="muted">
+                            Showing {visibleRows.toLocaleString()} of{" "}
+                            {filteredCarvedFiles.length.toLocaleString()}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-small"
+                            onClick={() =>
+                              setVisibleRows((rows) => rows + ROWS_PER_PAGE)
+                            }
+                          >
+                            Show more
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {previewTarget && (
@@ -1846,8 +2085,7 @@ export function RecoveryPanel({
                         <div className="panel-header">
                           <div className="panel-title-group">
                             <h4>
-                              Preview: {previewTarget.fileType.toUpperCase()} (
-                              {previewTarget.extension})
+                              {getFileLabel(previewTarget)}
                             </h4>
                             {previewData && (
                               <span className="badge badge-info-pill">
@@ -1863,7 +2101,7 @@ export function RecoveryPanel({
                           <div className="recovery-inline-actions">
                             <button
                               type="button"
-                              className="preset-btn"
+                              className="btn-secondary btn-small"
                               disabled={isBusy}
                               onClick={() =>
                                 toggleFileSelection(previewTarget.id)
@@ -1875,7 +2113,7 @@ export function RecoveryPanel({
                             </button>
                             <button
                               type="button"
-                              className="preset-btn"
+                              className="btn-secondary btn-small"
                               onClick={handleClosePreview}
                             >
                               Close
@@ -1955,7 +2193,7 @@ export function RecoveryPanel({
                                 <div className="recovery-preview-footer">
                                   <button
                                     type="button"
-                                    className="preset-btn"
+                                    className="btn-secondary btn-small"
                                     onClick={() =>
                                       setShowPreviewHex((prev) => !prev)
                                     }
@@ -1976,13 +2214,11 @@ export function RecoveryPanel({
                     <div className="banner banner-caution" role="note">
                       <div className="banner-body">
                         <strong>
-                          Step 3 — Output drive safety requirement
+                          Save to a different disk
                         </strong>
                         <p>
-                          Must be on a different physical drive than the scanned
-                          source device. Writing recovered files back onto the
-                          scanned source can overwrite unrecovered clusters and
-                          is blocked.
+                          Saving onto the scanned disk could overwrite the files
+                          you are trying to get back, so it is blocked.
                         </p>
                       </div>
                     </div>
@@ -1993,28 +2229,27 @@ export function RecoveryPanel({
                           className="preset-label"
                           htmlFor="recovery-output-dir"
                         >
-                          Output Directory (Different Drive)
+                          Save recovered files to
                         </label>
-                        <input
+                        <PathField
                           id="recovery-output-dir"
-                          type="text"
-                          className={`text-input mono ${
-                            outputPathOnSourceDevice ? "text-input-error" : ""
-                          }`}
+                          kind="directory"
+                          browseLabel="Browse for recovery output folder"
+                          inputClassName={outputPathOnSourceDevice ? "text-input-error" : ""}
                           placeholder="e.g. D:\recovered\session-01 or /mnt/backup/recovered"
                           value={outputDir}
                           disabled={isBusy}
-                          onChange={(e) => setOutputDir(e.target.value)}
+                          onChange={setOutputDir}
                         />
                         {outputPathOnSourceDevice ? (
                           <span className="field-error">
-                            Refused: output directory appears to be on the
-                            scanned source device. Choose another drive.
+                            This folder is on the scanned disk. Choose a folder
+                            on another disk.
                           </span>
                         ) : (
                           <span className="muted field-help">
-                            Must be on a different drive than the scanned source
-                            device.
+                            Original folders are recreated here when they are
+                            known.
                           </span>
                         )}
                       </div>
@@ -2027,9 +2262,51 @@ export function RecoveryPanel({
                       >
                         {isExtracting
                           ? "Recovering..."
-                          : `Recover Selected (${selectedItems.length})`}
+                          : `Recover ${selectedItems.length.toLocaleString()} selected`}
                       </button>
+                      {isExtracting && (
+                        <button
+                          type="button"
+                          className="btn-secondary recovery-extract-btn"
+                          onClick={() => void handleCancelScan()}
+                          disabled={isCancelling}
+                        >
+                          {isCancelling ? "Cancelling..." : "Cancel"}
+                        </button>
+                      )}
                     </div>
+
+                    {isExtracting && (
+                      <div className="progress-block">
+                        <div className="progress-header">
+                          <span className="progress-label">
+                            {formatBytes(extractProgress?.scannedBytes ?? 0)} of{" "}
+                            {formatBytes(extractProgress?.totalBytes ?? 0)} saved
+                          </span>
+                          <ProgressPercent
+                            value={clampPercent(extractProgress?.percent ?? 0)}
+                            running={isExtracting}
+                          />
+                        </div>
+                        <div
+                          className="progress-track"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(
+                            clampPercent(extractProgress?.percent ?? 0),
+                          )}
+                          aria-label="File recovery progress"
+                        >
+                          <div
+                            className="progress-fill progress-fill-active"
+                            style={{
+                              width: `${clampPercent(extractProgress?.percent ?? 0)}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     {extractError && (
                       <div className="banner banner-error" role="alert">
@@ -2042,13 +2319,45 @@ export function RecoveryPanel({
 
                     {extractReport && (
                       <div
-                        className="banner banner-success verdict-banner"
+                        className={`banner ${
+                          extractHasProblems
+                            ? "banner-caution"
+                            : "banner-success"
+                        } verdict-banner`}
                         role="status"
                       >
                         <div className="banner-body">
-                          <strong>Recovery Complete</strong>
+                          <strong>
+                            {extractReport.cancelled
+                              ? "Recovery cancelled"
+                              : extractHasProblems
+                                ? "Recovery finished with problems"
+                                : "Recovery complete"}
+                          </strong>
                           {extractReport.summary && (
                             <p>{extractReport.summary}</p>
+                          )}
+                          {(extractReport.unreadableBytes ?? 0) > 0 && (
+                            <p>
+                              {formatBytes(extractReport.unreadableBytes ?? 0)}{" "}
+                              could not be read, so some of these files have
+                              gaps.
+                            </p>
+                          )}
+                          {failedFiles.length > 0 && (
+                            <>
+                              <p>
+                                {failedFiles.length.toLocaleString()} could not
+                                be saved:
+                              </p>
+                              <ul className="recovery-saved-list">
+                                {failedFiles
+                                  .slice(0, MAX_LISTED_PATHS)
+                                  .map((message, index) => (
+                                    <li key={index}>{message}</li>
+                                  ))}
+                              </ul>
+                            </>
                           )}
                           <div className="verdict-metrics">
                             <span>
@@ -2065,16 +2374,29 @@ export function RecoveryPanel({
                             </span>
                           </div>
                           <div className="hash-detail">
-                            <span className="muted">Output Directory: </span>
+                            <span className="muted">Saved in: </span>
                             <span className="mono mono-break">
                               {extractReport.outputDir}
                             </span>
                           </div>
                           {extractReport.savedPaths.length > 0 && (
                             <ul className="recovery-saved-list mono mono-break">
-                              {extractReport.savedPaths.map((savedPath) => (
-                                <li key={savedPath}>{savedPath}</li>
-                              ))}
+                              {extractReport.savedPaths
+                                .slice(0, MAX_LISTED_PATHS)
+                                .map((savedPath) => (
+                                  <li key={savedPath}>{savedPath}</li>
+                                ))}
+                              {extractReport.savedPaths.length >
+                                MAX_LISTED_PATHS && (
+                                <li>
+                                  and{" "}
+                                  {(
+                                    extractReport.savedPaths.length -
+                                    MAX_LISTED_PATHS
+                                  ).toLocaleString()}{" "}
+                                  more
+                                </li>
+                              )}
                             </ul>
                           )}
                         </div>
@@ -2097,20 +2419,12 @@ export function RecoveryPanel({
           <section className="panel" aria-label="Recycle Bin Scanner">
             <div className="panel-header">
               <div className="panel-title-group">
-                <h3>Recycle Bin / Trash Recovery</h3>
+                <h3>Recycle Bin</h3>
                 <span className="count-pill">
                   Windows $Recycle.Bin · Linux .trashinfo · macOS .Trash
                 </span>
               </div>
 
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={isBusy}
-                onClick={() => void handleScanRecycleBin()}
-              >
-                {isScanningRecycle ? "Scanning..." : "Scan Recycle Bin"}
-              </button>
             </div>
 
             <div className="form-section">
@@ -2121,14 +2435,14 @@ export function RecoveryPanel({
                 >
                   Optional Drive or Path Filter
                 </label>
-                <input
+                <PathField
                   id="recycle-drive-filter"
-                  type="text"
-                  className="text-input mono"
+                  kind="directory"
+                  browseLabel="Browse for folder to scan"
                   placeholder="Leave blank for all drives, or enter e.g. C:\ or /home/user/.local/share/Trash"
                   value={recycleDriveOrPath}
                   disabled={isBusy}
-                  onChange={(e) => setRecycleDriveOrPath(e.target.value)}
+                  onChange={setRecycleDriveOrPath}
                 />
                 <div className="quick-fill-row">
                   <span className="quick-fill-label">Quick filter:</span>
@@ -2159,6 +2473,17 @@ export function RecoveryPanel({
               </div>
             </div>
 
+            <div className="action-bar">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={isBusy}
+                onClick={() => void handleScanRecycleBin()}
+              >
+                {isScanningRecycle ? "Scanning..." : "Scan Recycle Bin"}
+              </button>
+            </div>
+
             {isScanningRecycle && (
               <div className="state-box" role="status" aria-live="polite">
                 <span className="spinner" aria-hidden="true" />
@@ -2181,7 +2506,7 @@ export function RecoveryPanel({
               <div className="form-section">
                 <div className="panel-header">
                   <div className="panel-title-group">
-                    <h3>Trash / Recycle Bin Items</h3>
+                    <h3>Items found</h3>
                     <span className="count-pill">
                       {filteredRecycleItems.length} shown ·{" "}
                       {selectedRecycleItems.length} selected
@@ -2291,14 +2616,14 @@ export function RecoveryPanel({
                         >
                           Restore Output Directory
                         </label>
-                        <input
+                        <PathField
                           id="recycle-output-dir"
-                          type="text"
-                          className="text-input mono"
+                          kind="directory"
+                          browseLabel="Browse for restore output folder"
                           placeholder="e.g. D:\restored\trash-items or /mnt/backup/restored"
                           value={recycleOutputDir}
                           disabled={isBusy}
-                          onChange={(e) => setRecycleOutputDir(e.target.value)}
+                          onChange={setRecycleOutputDir}
                         />
                         <span className="muted field-help">
                           Restores intact items without overwriting existing
@@ -2392,7 +2717,7 @@ export function RecoveryPanel({
           <section className="panel" aria-label="Lost Partition Scanner">
             <div className="panel-header">
               <div className="panel-title-group">
-                <h3>Lost Partition Scanner</h3>
+                <h3>Search for lost partitions</h3>
                 {partDisplayPhase && (
                   <span
                     className={`badge ${PHASE_BADGE_CLASSES[partDisplayPhase]}`}
@@ -2402,28 +2727,6 @@ export function RecoveryPanel({
                 )}
               </div>
 
-              <div className="verify-actions">
-                {isScanningPartitions && (
-                  <button
-                    type="button"
-                    className="btn-danger"
-                    onClick={() => void handleCancelPartitionScan()}
-                    disabled={isCancellingPartitions}
-                  >
-                    {isCancellingPartitions ? "Cancelling..." : "Cancel"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!selectedDevice || isBusy}
-                  onClick={() => void handleScanLostPartitions()}
-                >
-                  {isScanningPartitions
-                    ? "Scanning..."
-                    : "Scan for Lost Partitions"}
-                </button>
-              </div>
             </div>
 
             <div className="banner banner-info" role="note">
@@ -2437,12 +2740,34 @@ export function RecoveryPanel({
               </div>
             </div>
 
-            {!selectedDevice && !isBusy && (
-              <p className="muted verify-hint" role="status">
-                Select a source device above to scan for lost or orphaned
-                partitions.
-              </p>
-            )}
+            <div className="action-bar">
+              {isScanningPartitions && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void handleCancelPartitionScan()}
+                  disabled={isCancellingPartitions}
+                >
+                  {isCancellingPartitions ? "Cancelling..." : "Cancel"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!selectedDevice || isBusy}
+                onClick={() => void handleScanLostPartitions()}
+              >
+                {isScanningPartitions
+                  ? "Scanning..."
+                  : "Scan for Lost Partitions"}
+              </button>
+              {!selectedDevice && !isBusy && (
+                <p className="muted verify-hint" role="status">
+                  Select a source device above to scan for lost or orphaned
+                  partitions.
+                </p>
+              )}
+            </div>
 
             {partitionScanError && (
               <div className="banner banner-error" role="alert">
@@ -2462,9 +2787,7 @@ export function RecoveryPanel({
                         ? `${PHASE_LABELS[partDisplayPhase]} progress`
                         : "Partition scan progress"}
                     </span>
-                    <span className="progress-percent">
-                      {partDisplayPercent.toFixed(1)}%
-                    </span>
+                    <ProgressPercent value={partDisplayPercent} running={isScanningPartitions} />
                   </div>
                   <div
                     className="progress-track"
@@ -2519,6 +2842,15 @@ export function RecoveryPanel({
 
             {partitionScanResult && !isScanningPartitions && (
               <div className="form-section">
+                {partitionScanDeviceKey !== deviceKey && (
+                  <div className="banner banner-caution" role="status">
+                    <div className="banner-body">
+                      <strong>Results are from another disk</strong>
+                      <p>These partitions were not found on the selected disk.</p>
+                    </div>
+                  </div>
+                )}
+
                 {partitionScanResult.summary && (
                   <p className="muted">{partitionScanResult.summary}</p>
                 )}
@@ -2600,25 +2932,12 @@ export function RecoveryPanel({
           <section className="panel" aria-label="File Repair Studio">
             <div className="panel-header">
               <div className="panel-title-group">
-                <h3>File Repair Studio</h3>
+                <h3>Repair a damaged file</h3>
                 <span className="badge badge-readonly">
                   Non-Destructive Copy
                 </span>
               </div>
 
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={
-                  isBusy ||
-                  trimmedRepairInput.length === 0 ||
-                  trimmedRepairOutput.length === 0 ||
-                  repairPathsIdentical
-                }
-                onClick={() => void handleRepairFile()}
-              >
-                {isRepairing ? "Repairing..." : "Repair File"}
-              </button>
             </div>
 
             <div className="recovery-repair-types-grid">
@@ -2655,14 +2974,15 @@ export function RecoveryPanel({
                 <label className="preset-label" htmlFor="repair-input-path">
                   Corrupted Input File Path
                 </label>
-                <input
+                <PathField
                   id="repair-input-path"
-                  type="text"
-                  className="text-input mono"
+                  kind="openFile"
+                  browseLabel="Browse for corrupted file"
+                  filters={REPAIR_FILTERS}
                   placeholder="e.g. D:\recovered\IMG_0042.jpg or /mnt/data/broken.pdf"
                   value={repairInputPath}
                   disabled={isBusy}
-                  onChange={(e) => setRepairInputPath(e.target.value)}
+                  onChange={setRepairInputPath}
                 />
                 <span className="muted field-help">
                   Supports JPEG, PNG, GIF, MP4, MOV, PDF, ZIP, DOCX, XLSX, PPTX.
@@ -2676,23 +2996,24 @@ export function RecoveryPanel({
                   </label>
                   <button
                     type="button"
-                    className="preset-btn"
+                    className="btn-secondary btn-small"
                     disabled={isBusy || trimmedRepairInput.length === 0}
                     onClick={handleSuggestRepairOutput}
                   >
                     Suggest Output Path
                   </button>
                 </div>
-                <input
+                <PathField
                   id="repair-output-path"
-                  type="text"
-                  className={`text-input mono ${
-                    repairPathsIdentical ? "text-input-error" : ""
-                  }`}
+                  kind="saveFile"
+                  browseLabel="Browse for repaired file destination"
+                  inputClassName={repairPathsIdentical ? "text-input-error" : ""}
+                  filters={repairOutputFilters(trimmedRepairInput)}
+                  defaultName={suggestRepairedOutputPath(trimmedRepairInput)}
                   placeholder="e.g. D:\repaired\IMG_0042_repaired.jpg"
                   value={repairOutputPath}
                   disabled={isBusy}
-                  onChange={(e) => setRepairOutputPath(e.target.value)}
+                  onChange={setRepairOutputPath}
                 />
                 {repairPathsIdentical ? (
                   <span className="field-error">
@@ -2705,6 +3026,29 @@ export function RecoveryPanel({
                   </span>
                 )}
               </div>
+            </div>
+
+            <div className="action-bar">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={
+                  isBusy ||
+                  trimmedRepairInput.length === 0 ||
+                  trimmedRepairOutput.length === 0 ||
+                  repairPathsIdentical
+                }
+                onClick={() => void handleRepairFile()}
+              >
+                {isRepairing ? "Repairing..." : "Repair File"}
+              </button>
+              {!isBusy &&
+                (trimmedRepairInput.length === 0 ||
+                  trimmedRepairOutput.length === 0) && (
+                  <p className="muted verify-hint" role="status">
+                    Choose the damaged file and where to save the repaired copy.
+                  </p>
+                )}
             </div>
 
             {isRepairing && (

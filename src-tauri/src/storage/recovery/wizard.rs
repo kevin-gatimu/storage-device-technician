@@ -1,14 +1,14 @@
 //! Data recovery wizard helpers: Recycle Bin / Trash recovery, lost partition scanning, and file preview.
 
-use std::fs::{self, File, create_dir_all};
+use std::fs::{self, File, OpenOptions, create_dir_all};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    RecoverableFile, RecoveryExtractReport, RecoveryPhase, RecoveryProgressEvent,
-    select_chunk_bytes, validate_block_geometry,
+    RecoverableFile, RecoveryExtractReport, RecoveryPhase, RecoveryProgressEvent, read_item,
+    salvage::SalvageReader, select_chunk_bytes, validate_block_geometry,
 };
 use crate::storage::{
     StorageDevice,
@@ -459,7 +459,7 @@ pub fn scan_recycle_bin(drive_or_path: Option<&str>) -> Result<Vec<RecycleBinIte
     Ok(items)
 }
 
-fn sanitize_restore_basename(raw_name: &str, fallback_index: usize) -> String {
+pub(super) fn sanitize_restore_basename(raw_name: &str, fallback_index: usize) -> String {
     let leaf = raw_name
         .rsplit(['/', '\\'])
         .find(|part| !part.is_empty() && *part != "." && *part != "..")
@@ -482,12 +482,14 @@ fn sanitize_restore_basename(raw_name: &str, fallback_index: usize) -> String {
     }
 }
 
-fn unique_destination_path(output_dir: &Path, safe_name: &str) -> PathBuf {
-    let initial = output_dir.join(safe_name);
-    if !initial.exists() {
-        return initial;
-    }
-
+/// Atomically claims an unused entry in `dir` named after `safe_name` (`name`, `name_1`, ...).
+///
+/// `create` must fail rather than reuse an existing entry (`create_new` / `create_dir`).
+fn claim_destination<T>(
+    dir: &Path,
+    safe_name: &str,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(PathBuf, T), String> {
     let path_obj = Path::new(safe_name);
     let stem = path_obj
         .file_stem()
@@ -496,24 +498,37 @@ fn unique_destination_path(output_dir: &Path, safe_name: &str) -> PathBuf {
         .unwrap_or(safe_name);
     let ext = path_obj.extension().and_then(|e| e.to_str());
 
-    for n in 1..=10_000u32 {
-        let candidate_name = match ext {
+    for n in 0..=10_000u32 {
+        let candidate = dir.join(match ext {
+            _ if n == 0 => safe_name.to_string(),
             Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
             _ => format!("{stem}_{n}"),
-        };
-        let candidate = output_dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+        });
+        match create(&candidate) {
+            Ok(created) => return Ok((candidate, created)),
+            // Windows reports some name clashes (file vs. directory) as other error kinds.
+            Err(_) if fs::symlink_metadata(&candidate).is_ok() => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed creating destination '{}': {err}",
+                    candidate.display()
+                ));
+            }
         }
     }
-    output_dir.join(format!("{stem}_copy"))
+    Err(format!(
+        "Could not find a free name for '{safe_name}' in '{}'",
+        dir.display()
+    ))
 }
 
-fn copy_file_synced(src: &Path, dst: &Path) -> Result<u64, String> {
+/// Copies `src` to a new file in `dir`, returning its path and the bytes copied.
+fn copy_file_synced(src: &Path, dir: &Path, safe_name: &str) -> Result<(PathBuf, u64), String> {
     let mut in_file = File::open(src)
         .map_err(|err| format!("Failed opening source '{}': {err}", src.display()))?;
-    let mut out_file = File::create(dst)
-        .map_err(|err| format!("Failed creating destination '{}': {err}", dst.display()))?;
+    let (dst, mut out_file) = claim_destination(dir, safe_name, |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })?;
     let copied = std::io::copy(&mut in_file, &mut out_file).map_err(|err| {
         format!(
             "Failed copying '{}' to '{}': {err}",
@@ -524,16 +539,16 @@ fn copy_file_synced(src: &Path, dst: &Path) -> Result<u64, String> {
     out_file
         .sync_all()
         .map_err(|err| format!("Failed syncing '{}': {err}", dst.display()))?;
-    Ok(copied)
+    Ok((dst, copied))
 }
 
-fn copy_dir_recursive_safe(src_dir: &Path, dst_dir: &Path) -> Result<u64, String> {
-    create_dir_all(dst_dir).map_err(|err| {
-        format!(
-            "Failed creating restored directory '{}': {err}",
-            dst_dir.display()
-        )
-    })?;
+/// Copies `src_dir` into a new directory in `dir`, returning its path and the bytes copied.
+fn copy_dir_recursive_safe(
+    src_dir: &Path,
+    dir: &Path,
+    safe_name: &str,
+) -> Result<(PathBuf, u64), String> {
+    let (dst_dir, ()) = claim_destination(dir, safe_name, |path| fs::create_dir(path))?;
     let mut total = 0u64;
     let entries = fs::read_dir(src_dir)
         .map_err(|err| format!("Failed reading directory '{}': {err}", src_dir.display()))?;
@@ -551,14 +566,15 @@ fn copy_dir_recursive_safe(src_dir: &Path, dst_dir: &Path) -> Result<u64, String
             continue;
         }
         let child_name = sanitize_restore_basename(&entry.file_name().to_string_lossy(), 0);
-        let dst_path = dst_dir.join(child_name);
         if meta.is_dir() {
-            total = total.saturating_add(copy_dir_recursive_safe(&src_path, &dst_path)?);
+            let (_, copied) = copy_dir_recursive_safe(&src_path, &dst_dir, &child_name)?;
+            total = total.saturating_add(copied);
         } else if meta.is_file() {
-            total = total.saturating_add(copy_file_synced(&src_path, &dst_path)?);
+            let (_, copied) = copy_file_synced(&src_path, &dst_dir, &child_name)?;
+            total = total.saturating_add(copied);
         }
     }
-    Ok(total)
+    Ok((dst_dir, total))
 }
 
 /// Safely restores Recycle Bin / Trash items into `output_dir` with sanitized filenames.
@@ -595,12 +611,10 @@ pub fn restore_recycle_bin_items(
             item.file_name.clone()
         };
         let safe_name = sanitize_restore_basename(&raw_name, idx);
-        let dest = unique_destination_path(output_dir, &safe_name);
-
-        let copied = if src.is_dir() {
-            copy_dir_recursive_safe(src, &dest)?
+        let (dest, copied) = if src.is_dir() {
+            copy_dir_recursive_safe(src, output_dir, &safe_name)?
         } else {
-            copy_file_synced(src, &dest)?
+            copy_file_synced(src, output_dir, &safe_name)?
         };
         total_bytes_recovered = total_bytes_recovered.saturating_add(copied);
         saved_paths.push(dest.to_string_lossy().into_owned());
@@ -612,6 +626,9 @@ pub fn restore_recycle_bin_items(
         recovered_count,
         total_bytes_recovered,
         saved_paths,
+        failed: Vec::new(),
+        unreadable_bytes: 0,
+        cancelled: false,
         summary: format!(
             "Restored {recovered_count} Recycle Bin item(s) ({total_bytes_recovered} bytes) to '{}'",
             output_dir.display()
@@ -771,6 +788,7 @@ pub fn scan_lost_partitions_block_device<D: BlockDevice, F: FnMut(RecoveryProgre
     let sec_usize = sector_size as usize;
     let chunk_bytes = select_chunk_bytes(total_bytes, sector_size);
     let mut read_buf = AlignedBuf::new(chunk_bytes, sec_usize)?;
+    let mut salvage = SalvageReader::default();
     let mut window: Vec<u8> = Vec::with_capacity(EXT4_SUPERBLOCK_WINDOW + chunk_bytes);
     let mut tail: Vec<u8> = Vec::new();
     let mut candidates: Vec<LostPartitionCandidate> = Vec::new();
@@ -789,7 +807,7 @@ pub fn scan_lost_partitions_block_device<D: BlockDevice, F: FnMut(RecoveryProgre
         }
 
         let len = (chunk_bytes as u64).min(total_bytes - offset) as usize;
-        block_dev.read_at(offset, &mut read_buf.as_mut_slice()[..len])?;
+        salvage.read(block_dev, offset, &mut read_buf.as_mut_slice()[..len])?;
         let chunk = &read_buf.as_slice()[..len];
 
         let window_base = offset - tail.len() as u64;
@@ -925,36 +943,22 @@ pub fn preview_block_file<D: BlockDevice>(
     block_dev: &mut D,
     item: &RecoverableFile,
 ) -> Result<FilePreview, String> {
-    let sector_size = u64::from(block_dev.sector_size());
-    if sector_size < 512 || !sector_size.is_power_of_two() {
-        return Err(format!("Unsupported logical sector size {sector_size}"));
-    }
-    let addressable_bytes = (block_dev.size_bytes() / sector_size) * sector_size;
     if item.size_bytes == 0 {
         return Err(format!("Cannot preview zero-byte item '{}'", item.id));
     }
-    if item.offset_bytes >= addressable_bytes {
-        return Err(format!(
-            "Preview offset {} exceeds addressable device size {addressable_bytes}",
-            item.offset_bytes
-        ));
-    }
-
-    let available = addressable_bytes - item.offset_bytes;
-    let target_len = item.size_bytes.min(available).min(MAX_PREVIEW_BYTES);
-    let truncated = item.size_bytes > target_len;
-    let item_end = item.offset_bytes + target_len;
-    let aligned_start = (item.offset_bytes / sector_size) * sector_size;
-    let aligned_end = item_end.div_ceil(sector_size) * sector_size;
-
-    let sec_usize = sector_size as usize;
-    let read_span = (aligned_end - aligned_start) as usize;
-    let mut aligned_buf = AlignedBuf::new(read_span, sec_usize)?;
-    block_dev.read_at(aligned_start, aligned_buf.as_mut_slice())?;
-
-    let slice_start = (item.offset_bytes - aligned_start) as usize;
-    let slice_end = slice_start + target_len as usize;
-    let data = &aligned_buf.as_slice()[slice_start..slice_end];
+    let mut data = Vec::new();
+    read_item(
+        block_dev,
+        item,
+        MAX_PREVIEW_BYTES,
+        &mut SalvageReader::default(),
+        |part| {
+            data.extend_from_slice(part);
+            Ok(())
+        },
+    )?;
+    let data = data.as_slice();
+    let truncated = item.size_bytes > data.len() as u64;
     let hex_dump = format_hex_dump(data);
 
     let ft = item.file_type.trim().to_ascii_lowercase();
@@ -1025,6 +1029,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: vec![],
+            stable_id: None,
         }
     }
 
@@ -1143,6 +1148,52 @@ mod tests {
     }
 
     #[test]
+    fn restore_never_overwrites_or_merges_existing_entries() {
+        let root = temp_dir("recycle_no_overwrite");
+        let out_dir = root.join("restored");
+        let src_dir = root.join("src_dir");
+        let src_file = root.join("src_file");
+        create_dir_all(src_dir.join("inner")).unwrap();
+        create_dir_all(out_dir.join("photos")).unwrap();
+        fs::write(src_dir.join("inner").join("a.txt"), b"new-a").unwrap();
+        fs::write(&src_file, b"new-doc").unwrap();
+        fs::write(out_dir.join("doc.txt"), b"old-doc").unwrap();
+        fs::write(out_dir.join("photos").join("old.txt"), b"old-photo").unwrap();
+
+        let item = |name: &str, path: &Path, is_directory: bool| RecycleBinItem {
+            id: "bin-0001".into(),
+            file_name: name.into(),
+            original_path: name.into(),
+            deleted_timestamp: None,
+            size_bytes: 0,
+            data_path: path.to_string_lossy().into_owned(),
+            is_directory,
+        };
+        let items = [
+            item("doc.txt", &src_file, false),
+            item("photos", &src_dir, true),
+            // A directory clashing with an existing file must also pick a new name.
+            item("doc.txt", &src_dir, true),
+        ];
+        let report = restore_recycle_bin_items(&items, &out_dir).unwrap();
+
+        assert_eq!(fs::read(out_dir.join("doc.txt")).unwrap(), b"old-doc");
+        assert_eq!(
+            fs::read(out_dir.join("photos").join("old.txt")).unwrap(),
+            b"old-photo"
+        );
+        assert!(!out_dir.join("photos").join("inner").exists());
+        assert_eq!(fs::read(&report.saved_paths[0]).unwrap(), b"new-doc");
+        for saved in &report.saved_paths[1..] {
+            let restored = Path::new(saved).join("inner").join("a.txt");
+            assert_eq!(fs::read(restored).unwrap(), b"new-a");
+        }
+        assert_ne!(report.saved_paths[0], report.saved_paths[2]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn scans_lost_partitions_ntfs_fat32_exfat_and_ext4() {
         let size = 2 * 1024 * 1024u64;
         let device = test_device(size);
@@ -1232,6 +1283,7 @@ mod tests {
             offset_bytes: 4096,
             size_bytes: png_bytes.len() as u64,
             confidence: "high".into(),
+            ..Default::default()
         };
 
         let preview = preview_block_file(&mut sim, &item).unwrap();

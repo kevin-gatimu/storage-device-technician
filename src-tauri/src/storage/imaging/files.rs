@@ -143,6 +143,20 @@ fn resolve_path_for_prefix_check(path: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Job-lock key for a folder backup/restore destination. The `folder:` prefix keeps it from
+/// colliding with device ids.
+pub fn folder_job_key(destination: &Path) -> Result<String, String> {
+    let components = normalized_components(&resolve_path_for_prefix_check(destination)?);
+    let joined = components.join("/");
+    // Default Windows and macOS volumes are case-insensitive.
+    let joined = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        joined.to_lowercase()
+    } else {
+        joined
+    };
+    Ok(format!("folder:{joined}"))
+}
+
 /// Extracts normalized path components for cross-platform prefix containment checks.
 fn normalized_components(path: &Path) -> Vec<String> {
     #[cfg(target_os = "windows")]
@@ -1623,6 +1637,21 @@ fn restore_without_manifest<F: FnMut(FileBackupProgressEvent)>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_job_key_normalizes_equivalent_destinations() {
+        let base = std::env::temp_dir().join("sdt_folder_key_missing");
+        let key = super::folder_job_key(&base.join("out")).unwrap();
+        assert!(key.starts_with("folder:"));
+        let dotted = base.join(".").join("sub").join("..").join("out");
+        let trailing = format!("{}/", base.join("out").display());
+        assert_eq!(super::folder_job_key(&dotted).unwrap(), key);
+        assert_eq!(
+            super::folder_job_key(std::path::Path::new(&trailing)).unwrap(),
+            key
+        );
+        assert_ne!(super::folder_job_key(&base.join("other")).unwrap(), key);
+    }
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
 

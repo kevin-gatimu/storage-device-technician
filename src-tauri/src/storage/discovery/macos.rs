@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::storage::StorageDevice;
 
-use super::{normalize_bus_type, push_unique_mount};
+use super::{combine_stable_id, normalize_bus_type, push_unique_mount};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn discover() -> Result<Vec<StorageDevice>, String> {
@@ -71,6 +71,8 @@ struct RawDiskutilBlock {
     removable: bool,
     mount_point: Option<String>,
     apfs_physical_stores: Vec<String>,
+    disk_uuid: Option<String>,
+    media_uuid: Option<String>,
 }
 
 /// Parses `diskutil info` text output (single block or `**********`-delimited blocks).
@@ -182,6 +184,10 @@ pub(crate) fn parse_macos_diskutil_output(text: &str) -> Vec<StorageDevice> {
                 removable,
                 is_system_disk,
                 mount_points,
+                stable_id: combine_stable_id(&[
+                    ("disk-uuid", block.disk_uuid.as_deref()),
+                    ("media-uuid", block.media_uuid.as_deref()),
+                ]),
             }
         })
         .collect()
@@ -219,6 +225,16 @@ fn parse_blocks(text: &str) -> Vec<RawDiskutilBlock> {
             "Device Identifier" => {
                 if !val.is_empty() {
                     current.device_id = Some(val.to_string());
+                }
+            }
+            "Disk / Partition UUID" => {
+                if !is_not_applicable(val) {
+                    current.disk_uuid = Some(val.to_string());
+                }
+            }
+            "Media UUID" => {
+                if !is_not_applicable(val) {
+                    current.media_uuid = Some(val.to_string());
                 }
             }
             "Device Node" => {
@@ -549,6 +565,27 @@ mod tests {
         assert_eq!(devices[0].bus_type, "PCIe");
         assert!(devices[0].is_system_disk);
         assert!(!devices[0].removable);
+    }
+
+    #[test]
+    fn parses_disk_uuid_into_stable_id_and_never_uses_the_disk_name() {
+        let text = r#"
+   Device Identifier:         disk4
+   Whole:                     Yes
+   Disk / Partition UUID:     1A2B3C4D-0000-4E5F-8899-AABBCCDDEEFF
+
+**********
+
+   Device Identifier:         disk5
+   Whole:                     Yes
+   Disk / Partition UUID:     Not applicable
+"#;
+        let devices = parse_macos_diskutil_output(text);
+        assert_eq!(
+            devices[0].stable_id.as_deref(),
+            Some("disk-uuid:1A2B3C4D-0000-4E5F-8899-AABBCCDDEEFF")
+        );
+        assert_eq!(devices[1].stable_id, None);
     }
 
     #[test]

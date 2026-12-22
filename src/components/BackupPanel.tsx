@@ -1,11 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
+import { ALL_FILES, PathField } from "./PathField";
+
+const IMAGE_FILTERS = [
+  { name: "Disk image", extensions: ["img", "bin", "raw"] },
+  ALL_FILES,
+];
 
 export type BackupScope = "files" | "image";
 
@@ -35,6 +47,7 @@ export interface ImageReport {
   checksumVerified: boolean;
   elapsedMs: number;
   cancelled: boolean;
+  unreadableBytes: number;
   summary: string;
 }
 
@@ -144,7 +157,7 @@ function getRestoreDisabledReason(
     return "Blocked: image restore overwrites all sectors and cannot run on a system disk.";
   }
   if (!isTargetArmed) {
-    return "Arm the target device above before starting a destructive image restore.";
+    return "Unlock the disk above before starting a destructive image restore.";
   }
   if (inputPath.trim().length === 0) {
     return "Enter an input .img file path to restore.";
@@ -223,6 +236,7 @@ export function BackupPanel({
 
   const mountedRef = useRef<boolean>(true);
   const activeRunIdRef = useRef<number>(0);
+  const jobIdRef = useRef<string | null>(null);
   const isRunningRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -237,17 +251,26 @@ export function BackupPanel({
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+
   useEffect(() => {
-    if (!isRunningRef.current) {
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
       setFileProgress(null);
       setFileReport(null);
       setImageProgress(null);
       setImageReport(null);
       setError(null);
       setIsCancelling(false);
-      setConfirmRestore(false);
     }
-  }, [selectedDevice?.id]);
+  }, [deviceKey]);
+
+  // Confirmation never carries over to another disk, even while a job runs.
+  useEffect(() => {
+    setConfirmRestore(false);
+  }, [deviceKey]);
 
   useEffect(() => {
     if (!isTargetArmed) {
@@ -347,6 +370,8 @@ export function BackupPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
@@ -372,6 +397,7 @@ export function BackupPanel({
 
     try {
       const result = await invoke<FileBackupReport>("start_folder_backup", {
+        jobId,
         sourceDir: trimmedSourceDir,
         destinationDir: trimmedDestinationDir,
         verifyChecksums: verifyFileBackupChecksums,
@@ -394,6 +420,8 @@ export function BackupPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -408,6 +436,8 @@ export function BackupPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
@@ -433,6 +463,7 @@ export function BackupPanel({
 
     try {
       const result = await invoke<FileBackupReport>("start_folder_restore", {
+        jobId,
         backupDir: trimmedBackupDir,
         targetDir: trimmedTargetDir,
         overwriteExisting,
@@ -459,6 +490,8 @@ export function BackupPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -473,6 +506,8 @@ export function BackupPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
@@ -496,6 +531,7 @@ export function BackupPanel({
 
     try {
       const result = await invoke<ImageReport>("start_disk_backup", {
+        jobId,
         device: selectedDevice,
         outputPath: trimmedOutputPath,
         verifyChecksum,
@@ -518,6 +554,8 @@ export function BackupPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -539,6 +577,8 @@ export function BackupPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
@@ -562,6 +602,7 @@ export function BackupPanel({
 
     try {
       const result = await invoke<ImageReport>("start_disk_restore", {
+        jobId,
         device: selectedDevice,
         inputPath: trimmedInputPath,
         expectedSha256: trimmedExpectedSha256 || null,
@@ -588,6 +629,8 @@ export function BackupPanel({
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -600,16 +643,22 @@ export function BackupPanel({
     if (!isRunning || isCancelling) {
       return;
     }
+    const jobId = jobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancelling(true);
+    setError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_image_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancelling(false);
-        setError(
-          formatErrorMessage(err, "Unable to cancel backup/restore operation."),
-        );
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && jobIdRef.current === jobId) {
+      setIsCancelling(false);
+      setError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
@@ -720,26 +769,6 @@ export function BackupPanel({
           )}
         </div>
 
-        <div className="verify-actions">
-          {isRunning && (
-            <button
-              type="button"
-              className="btn-danger"
-              onClick={() => void handleCancel()}
-              disabled={isCancelling}
-            >
-              {isCancelling ? "Cancelling..." : "Cancel"}
-            </button>
-          )}
-          <button
-            type="button"
-            className={primaryButtonClass}
-            disabled={!canStart}
-            onClick={handlePrimaryAction}
-          >
-            {primaryButtonLabel}
-          </button>
-        </div>
       </div>
 
       <div
@@ -822,14 +851,14 @@ export function BackupPanel({
                   <label className="preset-label" htmlFor="folder-source-dir">
                     Source folder / drive path
                   </label>
-                  <input
+                  <PathField
                     id="folder-source-dir"
-                    type="text"
-                    className="text-input mono"
+                    kind="directory"
+                    browseLabel="Browse for source folder"
                     placeholder="e.g. E:\ or /media/user/USB_DRIVE"
                     value={sourceDir}
                     disabled={isRunning}
-                    onChange={(e) => setSourceDir(e.target.value)}
+                    onChange={setSourceDir}
                   />
                   {availableMountPoints.length > 0 && (
                     <div className="quick-fill-row">
@@ -864,14 +893,14 @@ export function BackupPanel({
                   >
                     Destination backup folder
                   </label>
-                  <input
+                  <PathField
                     id="folder-destination-dir"
-                    type="text"
-                    className="text-input mono"
+                    kind="directory"
+                    browseLabel="Browse for destination backup folder"
                     placeholder="e.g. D:\backups\usb-drive-2026 or /mnt/backups/usb"
                     value={destinationDir}
                     disabled={isRunning}
-                    onChange={(e) => setDestinationDir(e.target.value)}
+                    onChange={setDestinationDir}
                   />
                   <span className="muted field-help">
                     Choose a folder on a separate drive with enough free space
@@ -905,14 +934,14 @@ export function BackupPanel({
                   <label className="preset-label" htmlFor="folder-backup-dir">
                     Backup folder path
                   </label>
-                  <input
+                  <PathField
                     id="folder-backup-dir"
-                    type="text"
-                    className="text-input mono"
+                    kind="directory"
+                    browseLabel="Browse for backup folder to restore"
                     placeholder="e.g. D:\backups\usb-drive-2026 or /mnt/backups/usb"
                     value={backupDir}
                     disabled={isRunning}
-                    onChange={(e) => setBackupDir(e.target.value)}
+                    onChange={setBackupDir}
                   />
                   <span className="muted field-help">
                     Folder created by a previous Files &amp; Folders backup.
@@ -923,14 +952,14 @@ export function BackupPanel({
                   <label className="preset-label" htmlFor="folder-target-dir">
                     Target restore folder
                   </label>
-                  <input
+                  <PathField
                     id="folder-target-dir"
-                    type="text"
-                    className="text-input mono"
+                    kind="directory"
+                    browseLabel="Browse for target restore folder"
                     placeholder="e.g. E:\ or /media/user/USB_DRIVE"
                     value={targetDir}
                     disabled={isRunning}
-                    onChange={(e) => setTargetDir(e.target.value)}
+                    onChange={setTargetDir}
                   />
                   {availableMountPoints.length > 0 && (
                     <div className="quick-fill-row">
@@ -1027,7 +1056,7 @@ export function BackupPanel({
             >
               <strong>Restore from .img (Destructive)</strong>
               <span className="muted">
-                Overwrite target sectors from a .img file. Requires armed
+                Overwrite target sectors from a .img file. Requires unlocked
                 non-system disk.
               </span>
             </button>
@@ -1052,14 +1081,16 @@ export function BackupPanel({
                 <label className="preset-label" htmlFor="backup-output-path">
                   Destination .img File Path
                 </label>
-                <input
+                <PathField
                   id="backup-output-path"
-                  type="text"
-                  className="text-input mono"
+                  kind="saveFile"
+                  browseLabel="Browse for destination image file"
+                  filters={IMAGE_FILTERS}
+                  defaultName="disk-backup.img"
                   placeholder="e.g. D:\images\disk-backup.img or /mnt/backups/disk.img"
                   value={outputPath}
                   disabled={isRunning}
-                  onChange={(e) => setOutputPath(e.target.value)}
+                  onChange={setOutputPath}
                 />
                 <span className="muted field-help">
                   Save the image file on a different volume with enough free
@@ -1090,14 +1121,15 @@ export function BackupPanel({
                   <label className="preset-label" htmlFor="restore-input-path">
                     Source .img File Path
                   </label>
-                  <input
+                  <PathField
                     id="restore-input-path"
-                    type="text"
-                    className="text-input mono"
+                    kind="openFile"
+                    browseLabel="Browse for source image file"
+                    filters={IMAGE_FILTERS}
                     placeholder="e.g. D:\images\disk-backup.img or /mnt/backups/disk.img"
                     value={inputPath}
                     disabled={isRunning}
-                    onChange={(e) => setInputPath(e.target.value)}
+                    onChange={setInputPath}
                   />
                   <span className="muted field-help">
                     Raw disk image file to write block-for-block onto the target
@@ -1159,11 +1191,31 @@ export function BackupPanel({
         </>
       )}
 
-      {disabledReason && (
-        <p className="muted verify-hint" role="status">
-          {disabledReason}
-        </p>
-      )}
+      <div className="action-bar">
+        {isRunning && (
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void handleCancel()}
+            disabled={isCancelling}
+          >
+            {isCancelling ? "Cancelling..." : "Cancel"}
+          </button>
+        )}
+        <button
+          type="button"
+          className={primaryButtonClass}
+          disabled={!canStart}
+          onClick={handlePrimaryAction}
+        >
+          {primaryButtonLabel}
+        </button>
+        {disabledReason && (
+          <p className="muted verify-hint" role="status">
+            {disabledReason}
+          </p>
+        )}
+      </div>
 
       {error && (
         <div className="banner banner-error" role="alert">
@@ -1193,9 +1245,7 @@ export function BackupPanel({
                   ? `${FILE_PHASE_LABELS[activeFilePhase]} progress`
                   : "Progress"}
               </span>
-              <span className="progress-percent">
-                {fileDisplayPercent.toFixed(1)}%
-              </span>
+              <ProgressPercent value={fileDisplayPercent} running={isRunning} />
             </div>
             <div
               className="progress-track"
@@ -1279,9 +1329,7 @@ export function BackupPanel({
                   ? `${IMAGE_PHASE_LABELS[activeImagePhase]} progress`
                   : "Progress"}
               </span>
-              <span className="progress-percent">
-                {imageDisplayPercent.toFixed(1)}%
-              </span>
+              <ProgressPercent value={imageDisplayPercent} running={isRunning} />
             </div>
             <div
               className="progress-track"
@@ -1407,13 +1455,18 @@ function FileBackupReportBanner({ report }: { report: FileBackupReport }) {
 }
 
 function ImageReportBanner({ report }: { report: ImageReport }) {
-  const bannerClass = report.cancelled ? "banner-caution" : "banner-success";
+  const bannerClass =
+    report.cancelled || report.unreadableBytes > 0
+      ? "banner-caution"
+      : "banner-success";
   const title = report.cancelled
     ? report.mode === "backup"
       ? "Backup Cancelled"
       : "Restore Cancelled"
     : report.mode === "backup"
-      ? "Backup Complete"
+      ? report.unreadableBytes > 0
+        ? "Backup finished, but part of the disk could not be read"
+        : "Backup Complete"
       : "Restore Complete";
 
   return (

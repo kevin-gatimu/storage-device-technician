@@ -5,49 +5,40 @@ use serde_json::Value;
 
 use crate::storage::StorageDevice;
 
-use super::{normalize_bus_type, push_unique_mount};
+use super::{combine_stable_id, normalize_bus_type, push_unique_mount};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn discover() -> Result<Vec<StorageDevice>, String> {
     use std::process::Command;
 
-    let primary = Command::new("lsblk")
-        .args([
-            "-J",
-            "-b",
-            "-o",
-            "NAME,MODEL,TRAN,SIZE,LOG-SEC,RM,MOUNTPOINTS,TYPE",
-        ])
-        .output()
-        .map_err(|err| format!("Failed to invoke lsblk for disk discovery: {err}"))?;
+    // Older util-linux (<2.37) only exposes singular MOUNTPOINT; the last set also drops the
+    // identity columns for releases that predate them.
+    const COLUMN_SETS: [&str; 3] = [
+        "NAME,MODEL,TRAN,SIZE,LOG-SEC,RM,MOUNTPOINTS,TYPE,SERIAL,WWN",
+        "NAME,MODEL,TRAN,SIZE,LOG-SEC,RM,MOUNTPOINT,TYPE,SERIAL,WWN",
+        "NAME,MODEL,TRAN,SIZE,LOG-SEC,RM,MOUNTPOINT,TYPE",
+    ];
 
-    if primary.status.success() {
-        let stdout = String::from_utf8_lossy(&primary.stdout);
-        return parse_linux_lsblk_json(&stdout);
-    }
+    let mut failure = String::new();
+    for columns in COLUMN_SETS {
+        let output = Command::new("lsblk")
+            .args(["-J", "-b", "-o", columns])
+            .output()
+            .map_err(|err| format!("Failed to invoke lsblk for disk discovery: {err}"))?;
 
-    // Older util-linux (<2.37) only exposes singular MOUNTPOINT.
-    let fallback = Command::new("lsblk")
-        .args([
-            "-J",
-            "-b",
-            "-o",
-            "NAME,MODEL,TRAN,SIZE,LOG-SEC,RM,MOUNTPOINT,TYPE",
-        ])
-        .output()
-        .map_err(|err| format!("Failed to invoke lsblk fallback for disk discovery: {err}"))?;
+        if output.status.success() {
+            return parse_linux_lsblk_json(&String::from_utf8_lossy(&output.stdout));
+        }
 
-    if !fallback.status.success() {
-        let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("lsblk exited with status {}", fallback.status)
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        failure = if stderr.is_empty() {
+            format!("lsblk exited with status {}", output.status)
         } else {
             format!("lsblk disk discovery failed: {stderr}")
-        });
+        };
     }
 
-    let stdout = String::from_utf8_lossy(&fallback.stdout);
-    parse_linux_lsblk_json(&stdout)
+    Err(failure)
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +66,10 @@ struct LsblkDevice {
     mountpoints: Option<Vec<Option<String>>>,
     #[serde(default, rename = "type")]
     dev_type: Option<String>,
+    #[serde(default)]
+    serial: Option<String>,
+    #[serde(default)]
+    wwn: Option<String>,
     #[serde(default)]
     children: Option<Vec<LsblkDevice>>,
 }
@@ -151,6 +146,10 @@ pub(crate) fn parse_linux_lsblk_json(json: &str) -> Result<Vec<StorageDevice>, S
             removable,
             is_system_disk,
             mount_points,
+            stable_id: combine_stable_id(&[
+                ("serial", dev.serial.as_deref()),
+                ("wwn", dev.wwn.as_deref()),
+            ]),
         });
     }
 
@@ -331,6 +330,20 @@ mod tests {
         assert_eq!(devices[0].logical_sector_size, 4096);
         assert!(devices[0].is_system_disk);
         assert_eq!(devices[0].mount_points, vec!["/boot"]);
+    }
+
+    #[test]
+    fn parses_serial_and_wwn_into_stable_id() {
+        let json = r#"{"blockdevices": [
+            {"name": "sda", "type": "disk", "serial": " S4EVNF0M ", "wwn": "0x5002538e"},
+            {"name": "sdb", "type": "disk", "serial": "000000000000", "wwn": null}
+        ]}"#;
+        let devices = parse_linux_lsblk_json(json).unwrap();
+        assert_eq!(
+            devices[0].stable_id.as_deref(),
+            Some("serial:S4EVNF0M|wwn:0x5002538e")
+        );
+        assert_eq!(devices[1].stable_id, None);
     }
 
     #[test]

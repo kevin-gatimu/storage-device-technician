@@ -10,3 +10,6 @@ Ordered implementation milestones for Neon-orchestrated worker slices:
 6. **06-wipe-and-soft-clean:** Irreversible zero/random/NIST wipe plus reversible soft-clean (persists verified MBR/GPT + boot-sector backup before clearing metadata).
 7. **07-deleted-file-recovery:** Signature carving (JPEG, PNG, PDF, ZIP, MP4, DOCX) and NTFS/FAT metadata recovery with strict target-drive separation guard.
 8. **08-smart-and-usb-inspector:** S.M.A.R.T. / NVMe health telemetry, wear level, temperature, and USB VID/PID controller inspection.
+12. **12-safety-hardening:** Disk identity revalidation, partition guard and locking gaps, no-overwrite recovery output, and per-job cancellation.
+13. **13-technician-usability:** File pickers, automatic device detection, exportable reports, and clearer convert wording.
+14. **14-recovery-and-maintenance:** NTFS/FAT metadata recovery, UI tests, component split, CSP, and changelog.

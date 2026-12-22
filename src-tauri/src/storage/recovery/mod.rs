@@ -1,15 +1,23 @@
 //! Streaming signature-based deleted-file carving and safe extraction engine.
 
 pub mod repair;
+pub(crate) mod salvage;
+mod structure;
+pub mod undelete;
 pub mod wizard;
 
-use std::fs::{File, create_dir_all};
-use std::io::Write;
-use std::path::Path;
+use std::fs::{self, OpenOptions, create_dir_all};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use self::{
+    salvage::SalvageReader,
+    structure::{Measured, Probe, ProbeCache},
+};
 
 use crate::storage::{
     StorageDevice,
@@ -20,17 +28,17 @@ use crate::storage::{
 /// Streaming I/O chunk size (1 MiB) for signature carving scans and extractions.
 const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// Overlap bytes retained across chunk boundaries so footers and box headers are never split.
-const CHUNK_TAIL_OVERLAP: usize = 64;
+/// Furthest an end marker is searched for when a file's own structure is damaged.
+const MAX_MARKER_SEARCH_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum lookahead span (16 MiB) when searching for a carved file's footer across chunks.
-const MAX_CARVE_CAP_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest file whose size is trusted enough to skip its contents without seeing its end.
+const MAX_BLIND_SKIP_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Fallback size (2 MiB) used when a valid header has no detectable footer before EOF or cap.
+/// Size used when neither the structure nor an end marker shows where a file ends.
 const FALLBACK_CARVE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum concurrent open carve candidates tracked across chunk boundaries.
-const MAX_OPEN_CARVES: usize = 64;
+/// Same, for formats whose files are usually large.
+const FALLBACK_VIDEO_BYTES: u64 = 256 * 1024 * 1024;
 
 const JPEG_HEADER: &[u8] = &[0xFF, 0xD8, 0xFF];
 const JPEG_FOOTER: &[u8] = &[0xFF, 0xD9];
@@ -40,7 +48,6 @@ const PNG_FOOTER: &[u8] = &[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
 
 const GIF87_HEADER: &[u8] = b"GIF87a";
 const GIF89_HEADER: &[u8] = b"GIF89a";
-const GIF_TRAILER: &[u8] = &[0x3B];
 
 const BMP_HEADER: &[u8] = b"BM";
 const TIFF_LE_HEADER: &[u8] = &[0x49, 0x49, 0x2A, 0x00];
@@ -55,12 +62,10 @@ const PDF_FOOTER: &[u8] = b"%%EOF";
 
 const ZIP_HEADER: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
 const ZIP_EOCD: &[u8] = &[0x50, 0x4B, 0x05, 0x06];
-const ZIP_EOCD_MIN_BYTES: usize = 22;
 const SEVEN_Z_HEADER: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const RAR_HEADER: &[u8] = &[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
-const SQLITE_HEADER_PROBE_BYTES: usize = 32;
 
 const KNOWN_MP4_BOXES: &[[u8; 4]] = &[
     *b"ftyp", *b"pdin", *b"moov", *b"moof", *b"mfra", *b"mdat", *b"free", *b"skip", *b"meta",
@@ -68,7 +73,7 @@ const KNOWN_MP4_BOXES: &[[u8; 4]] = &[
 ];
 
 /// Metadata for a carved file candidate discovered during a block device scan.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoverableFile {
     pub id: String,
@@ -78,6 +83,25 @@ pub struct RecoverableFile {
     pub offset_bytes: u64,
     pub size_bytes: u64,
     pub confidence: String,
+    /// Original name and folder, when the file system still records them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Where the contents lie, in order. Empty means one piece at `offset_bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extents: Vec<FileExtent>,
+    /// Contents small enough to be stored inside the file system's own record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_data: Option<Vec<u8>>,
+}
+
+/// One contiguous piece of a file. A missing offset is a hole that reads as zeros.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileExtent {
+    pub offset_bytes: Option<u64>,
+    pub length_bytes: u64,
 }
 
 /// Lifecycle phase emitted in `RecoveryProgressEvent`.
@@ -85,6 +109,7 @@ pub struct RecoverableFile {
 #[serde(rename_all = "camelCase")]
 pub enum RecoveryPhase {
     Scanning,
+    Extracting,
     Complete,
     Cancelled,
 }
@@ -109,6 +134,10 @@ pub struct RecoveryScanReport {
     pub files: Vec<RecoverableFile>,
     pub elapsed_ms: u64,
     pub cancelled: bool,
+    /// The scan stopped early because it found as many files as it was allowed to.
+    pub limit_reached: bool,
+    /// Bytes on bad sectors that were skipped.
+    pub unreadable_bytes: u64,
     pub summary: String,
 }
 
@@ -120,6 +149,11 @@ pub struct RecoveryExtractReport {
     pub recovered_count: u32,
     pub total_bytes_recovered: u64,
     pub saved_paths: Vec<String>,
+    /// One message for each file that could not be saved.
+    pub failed: Vec<String>,
+    /// Bytes on bad sectors, which are zeros in the saved files.
+    pub unreadable_bytes: u64,
+    pub cancelled: bool,
     pub summary: String,
 }
 
@@ -131,6 +165,7 @@ enum CarveKind {
     Webp,
     Bmp,
     Tiff,
+    Heic,
     Mp4,
     Mov,
     Avi,
@@ -138,6 +173,7 @@ enum CarveKind {
     Mp3,
     Wav,
     Flac,
+    M4a,
     Pdf,
     Docx,
     Xlsx,
@@ -157,6 +193,7 @@ impl CarveKind {
             Self::Webp => "webp",
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
+            Self::Heic => "heic",
             Self::Mp4 => "mp4",
             Self::Mov => "mov",
             Self::Avi => "avi",
@@ -164,6 +201,7 @@ impl CarveKind {
             Self::Mp3 => "mp3",
             Self::Wav => "wav",
             Self::Flac => "flac",
+            Self::M4a => "m4a",
             Self::Pdf => "pdf",
             Self::Docx => "docx",
             Self::Xlsx => "xlsx",
@@ -177,9 +215,15 @@ impl CarveKind {
 
     fn category(self) -> &'static str {
         match self {
-            Self::Jpeg | Self::Png | Self::Gif | Self::Webp | Self::Bmp | Self::Tiff => "photo",
+            Self::Jpeg
+            | Self::Png
+            | Self::Gif
+            | Self::Webp
+            | Self::Bmp
+            | Self::Tiff
+            | Self::Heic => "photo",
             Self::Mp4 | Self::Mov | Self::Avi | Self::Mkv => "video",
-            Self::Mp3 | Self::Wav | Self::Flac => "audio",
+            Self::Mp3 | Self::Wav | Self::Flac | Self::M4a => "audio",
             Self::Pdf | Self::Docx | Self::Xlsx | Self::Pptx => "document",
             Self::Zip | Self::SevenZ | Self::Rar => "archive",
             Self::Sqlite => "database",
@@ -194,6 +238,7 @@ impl CarveKind {
             Self::Webp => "webp",
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
+            Self::Heic => "heic",
             Self::Mp4 => "mp4",
             Self::Mov => "mov",
             Self::Avi => "avi",
@@ -201,6 +246,7 @@ impl CarveKind {
             Self::Mp3 => "mp3",
             Self::Wav => "wav",
             Self::Flac => "flac",
+            Self::M4a => "m4a",
             Self::Pdf => "pdf",
             Self::Docx => "docx",
             Self::Xlsx => "xlsx",
@@ -211,215 +257,59 @@ impl CarveKind {
             Self::Sqlite => "sqlite",
         }
     }
+}
 
-    fn header_len(self) -> usize {
-        match self {
-            Self::Jpeg => JPEG_HEADER.len(),
-            Self::Png => PNG_HEADER.len(),
-            Self::Gif => 13,
-            Self::Webp | Self::Avi | Self::Wav | Self::Mp4 | Self::Mov => 12,
-            Self::Bmp => 6,
-            Self::Tiff => 4,
-            Self::Mkv => MKV_HEADER.len(),
-            Self::Mp3 => MP3_ID3_HEADER.len(),
-            Self::Flac => FLAC_HEADER.len(),
-            Self::Pdf => PDF_HEADER.len(),
-            Self::Docx | Self::Xlsx | Self::Pptx | Self::Zip => ZIP_HEADER.len(),
-            Self::SevenZ => 32,
-            Self::Rar => RAR_HEADER.len(),
-            Self::Sqlite => SQLITE_HEADER.len(),
-        }
+impl CarveKind {
+    const ALL: [Self; 23] = [
+        Self::Jpeg,
+        Self::Png,
+        Self::Gif,
+        Self::Webp,
+        Self::Bmp,
+        Self::Tiff,
+        Self::Heic,
+        Self::Mp4,
+        Self::Mov,
+        Self::Avi,
+        Self::Mkv,
+        Self::Mp3,
+        Self::Wav,
+        Self::Flac,
+        Self::M4a,
+        Self::Pdf,
+        Self::Docx,
+        Self::Xlsx,
+        Self::Pptx,
+        Self::Zip,
+        Self::SevenZ,
+        Self::Rar,
+        Self::Sqlite,
+    ];
+
+    /// True when `filter` names this format, its extension, or its category (singular or plural).
+    fn matches_filter(self, filter: &str) -> bool {
+        let filter = filter.trim().to_ascii_lowercase();
+        [self.file_type(), self.extension(), self.category()].contains(&filter.as_str())
+            || filter.strip_suffix('s') == Some(self.category())
+            || matches!(
+                (self, filter.as_str()),
+                (Self::Tiff, "tif") | (Self::Sqlite, "sqlite3") | (Self::Heic, "heif")
+            )
+    }
+
+    fn is_zip_based(self) -> bool {
+        matches!(self, Self::Zip | Self::Docx | Self::Xlsx | Self::Pptx)
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct EnabledTypes {
-    jpeg: bool,
-    png: bool,
-    gif: bool,
-    webp: bool,
-    bmp: bool,
-    tiff: bool,
-    mp4: bool,
-    mov: bool,
-    avi: bool,
-    mkv: bool,
-    mp3: bool,
-    wav: bool,
-    flac: bool,
-    pdf: bool,
-    docx: bool,
-    xlsx: bool,
-    pptx: bool,
-    zip: bool,
-    seven_z: bool,
-    rar: bool,
-    sqlite: bool,
-}
-
-impl EnabledTypes {
-    fn from_filter(file_types: &[String]) -> Self {
-        if file_types.is_empty() {
-            return Self {
-                jpeg: true,
-                png: true,
-                gif: true,
-                webp: true,
-                bmp: true,
-                tiff: true,
-                mp4: true,
-                mov: true,
-                avi: true,
-                mkv: true,
-                mp3: true,
-                wav: true,
-                flac: true,
-                pdf: true,
-                docx: true,
-                xlsx: true,
-                pptx: true,
-                zip: true,
-                seven_z: true,
-                rar: true,
-                sqlite: true,
-            };
-        }
-
-        let mut enabled = Self::default();
-        for raw in file_types {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "jpeg" | "jpg" => enabled.jpeg = true,
-                "png" => enabled.png = true,
-                "gif" => enabled.gif = true,
-                "webp" => enabled.webp = true,
-                "bmp" => enabled.bmp = true,
-                "tiff" | "tif" => enabled.tiff = true,
-                "mp4" => enabled.mp4 = true,
-                "mov" => enabled.mov = true,
-                "avi" => enabled.avi = true,
-                "mkv" => enabled.mkv = true,
-                "mp3" => enabled.mp3 = true,
-                "wav" => enabled.wav = true,
-                "flac" => enabled.flac = true,
-                "pdf" => enabled.pdf = true,
-                "docx" => enabled.docx = true,
-                "xlsx" => enabled.xlsx = true,
-                "pptx" => enabled.pptx = true,
-                "zip" => enabled.zip = true,
-                "7z" => enabled.seven_z = true,
-                "rar" => enabled.rar = true,
-                "sqlite" | "sqlite3" => enabled.sqlite = true,
-                "photo" | "photos" => {
-                    enabled.jpeg = true;
-                    enabled.png = true;
-                    enabled.gif = true;
-                    enabled.webp = true;
-                    enabled.bmp = true;
-                    enabled.tiff = true;
-                }
-                "video" | "videos" => {
-                    enabled.mp4 = true;
-                    enabled.mov = true;
-                    enabled.avi = true;
-                    enabled.mkv = true;
-                }
-                "audio" => {
-                    enabled.mp3 = true;
-                    enabled.wav = true;
-                    enabled.flac = true;
-                }
-                "document" | "documents" => {
-                    enabled.pdf = true;
-                    enabled.docx = true;
-                    enabled.xlsx = true;
-                    enabled.pptx = true;
-                }
-                "archive" | "archives" => {
-                    enabled.zip = true;
-                    enabled.seven_z = true;
-                    enabled.rar = true;
-                }
-                "database" | "databases" => {
-                    enabled.sqlite = true;
-                }
-                _ => {}
-            }
-        }
-        enabled
-    }
-
-    fn is_enabled(self, kind: CarveKind) -> bool {
-        match kind {
-            CarveKind::Jpeg => self.jpeg,
-            CarveKind::Png => self.png,
-            CarveKind::Gif => self.gif,
-            CarveKind::Webp => self.webp,
-            CarveKind::Bmp => self.bmp,
-            CarveKind::Tiff => self.tiff,
-            CarveKind::Mp4 => self.mp4,
-            CarveKind::Mov => self.mov,
-            CarveKind::Avi => self.avi,
-            CarveKind::Mkv => self.mkv,
-            CarveKind::Mp3 => self.mp3,
-            CarveKind::Wav => self.wav,
-            CarveKind::Flac => self.flac,
-            CarveKind::Pdf => self.pdf,
-            CarveKind::Docx => self.docx,
-            CarveKind::Xlsx => self.xlsx,
-            CarveKind::Pptx => self.pptx,
-            CarveKind::Zip => self.zip,
-            CarveKind::SevenZ => self.seven_z,
-            CarveKind::Rar => self.rar,
-            CarveKind::Sqlite => self.sqlite,
-        }
-    }
-
-    fn any(self) -> bool {
-        self.jpeg
-            || self.png
-            || self.gif
-            || self.webp
-            || self.bmp
-            || self.tiff
-            || self.mp4
-            || self.mov
-            || self.avi
-            || self.mkv
-            || self.mp3
-            || self.wav
-            || self.flac
-            || self.pdf
-            || self.docx
-            || self.xlsx
-            || self.pptx
-            || self.zip
-            || self.seven_z
-            || self.rar
-            || self.sqlite
-    }
-}
-
-#[derive(Debug, Clone)]
-enum OpenKindState {
-    Footer {
-        searched_until: u64,
-    },
-    IsoBmff {
-        next_box_offset: u64,
-        saw_media_box: bool,
-    },
-    Riff,
-    Bmp,
-    SevenZ,
-    Sqlite,
-    Fallback,
-}
-
-#[derive(Debug, Clone)]
-struct OpenCarve {
-    kind: CarveKind,
-    start_offset: u64,
-    state: OpenKindState,
+/// Formats selected by `file_types`. An empty filter selects all of them.
+fn enabled_kinds(file_types: &[String]) -> Vec<CarveKind> {
+    CarveKind::ALL
+        .into_iter()
+        .filter(|kind| {
+            file_types.is_empty() || file_types.iter().any(|raw| kind.matches_filter(raw))
+        })
+        .collect()
 }
 
 pub(crate) fn validate_block_geometry<D: BlockDevice>(
@@ -458,577 +348,101 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn build_carved_file(
+/// Identifies the format that starts at the beginning of `sector`.
+fn detect_signature(sector: &[u8]) -> Option<CarveKind> {
+    if sector.len() < 32 {
+        return None;
+    }
+    let brand = &sector[8..12];
+    Some(match sector {
+        s if s.starts_with(JPEG_HEADER) => CarveKind::Jpeg,
+        s if s.starts_with(PNG_HEADER) => CarveKind::Png,
+        s if s.starts_with(GIF87_HEADER) || s.starts_with(GIF89_HEADER) => CarveKind::Gif,
+        s if s.starts_with(b"RIFF") => match brand {
+            b"WEBP" => CarveKind::Webp,
+            b"AVI " => CarveKind::Avi,
+            b"WAVE" => CarveKind::Wav,
+            _ => return None,
+        },
+        s if s.starts_with(BMP_HEADER) => CarveKind::Bmp,
+        s if s.starts_with(TIFF_LE_HEADER) || s.starts_with(TIFF_BE_HEADER) => CarveKind::Tiff,
+        s if s.starts_with(PDF_HEADER) => CarveKind::Pdf,
+        s if s.starts_with(ZIP_HEADER) => {
+            let probe = &s[..s.len().min(512)];
+            if find_subslice(probe, b"word/").is_some() {
+                CarveKind::Docx
+            } else if find_subslice(probe, b"xl/").is_some() {
+                CarveKind::Xlsx
+            } else if find_subslice(probe, b"ppt/").is_some() {
+                CarveKind::Pptx
+            } else {
+                CarveKind::Zip
+            }
+        }
+        s if s.starts_with(SEVEN_Z_HEADER) => CarveKind::SevenZ,
+        s if s.starts_with(RAR_HEADER) => CarveKind::Rar,
+        s if &s[4..8] == b"ftyp" => {
+            let box_size = u32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+            if !(12..=4096).contains(&box_size) || !brand.iter().all(|b| (0x20..0x7F).contains(b)) {
+                return None;
+            }
+            match brand {
+                b"qt  " => CarveKind::Mov,
+                b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"avif" => CarveKind::Heic,
+                b"M4A " | b"M4B " => CarveKind::M4a,
+                _ => CarveKind::Mp4,
+            }
+        }
+        s if s.starts_with(MKV_HEADER) => CarveKind::Mkv,
+        s if s.starts_with(MP3_ID3_HEADER) => CarveKind::Mp3,
+        s if s.starts_with(FLAC_HEADER) => CarveKind::Flac,
+        s if s.starts_with(SQLITE_HEADER) => CarveKind::Sqlite,
+        _ => return None,
+    })
+}
+
+/// Best guess for a file whose own structure is damaged. Returns `None` for signatures too
+/// short to mean anything on their own.
+fn estimate_size<D: BlockDevice>(
+    probe: &mut Probe<'_, D>,
     kind: CarveKind,
-    offset_bytes: u64,
-    size_bytes: u64,
-    confidence: &str,
-) -> RecoverableFile {
-    RecoverableFile {
-        id: String::new(),
-        file_type: kind.file_type().to_string(),
-        category: kind.category().to_string(),
-        extension: kind.extension().to_string(),
-        offset_bytes,
-        size_bytes,
-        confidence: confidence.to_string(),
-    }
-}
-
-fn capped_fallback_size(start_offset: u64, upper_bound: u64) -> u64 {
-    upper_bound
-        .saturating_sub(start_offset)
-        .clamp(1, FALLBACK_CARVE_BYTES)
-}
-
-/// Attempts to advance an open carve across `window` (`[window_base .. window_end)`).
-///
-/// Returns `Some(RecoverableFile)` once the file's boundary or carve cap is resolved, or `None`
-/// if more bytes from subsequent chunks are needed.
-fn try_advance_open_carve(
-    open: &mut OpenCarve,
-    window: &[u8],
-    window_base: u64,
+    start: u64,
     total_bytes: u64,
-) -> Option<RecoverableFile> {
-    let window_end = window_base + window.len() as u64;
-    let max_end = open
-        .start_offset
-        .saturating_add(MAX_CARVE_CAP_BYTES)
-        .min(total_bytes);
-
-    match &mut open.state {
-        OpenKindState::Footer { searched_until } => {
-            let footer_start_min = open.start_offset + open.kind.header_len() as u64;
-            let search_abs = (*searched_until).max(footer_start_min);
-            if search_abs >= window_end {
-                return None;
-            }
-            let start_idx = search_abs.saturating_sub(window_base) as usize;
-            let limit_abs = window_end.min(max_end);
-            let end_idx = limit_abs.saturating_sub(window_base) as usize;
-            if end_idx <= start_idx {
-                if window_end >= max_end {
-                    return Some(build_carved_file(
-                        open.kind,
-                        open.start_offset,
-                        capped_fallback_size(open.start_offset, total_bytes),
-                        "medium",
-                    ));
-                }
-                return None;
-            }
-            let slice = &window[start_idx..end_idx];
-
-            match open.kind {
-                CarveKind::Jpeg => {
-                    if let Some(pos) = find_subslice(slice, JPEG_FOOTER) {
-                        let end_abs = window_base + (start_idx + pos + JPEG_FOOTER.len()) as u64;
-                        return Some(build_carved_file(
-                            CarveKind::Jpeg,
-                            open.start_offset,
-                            end_abs - open.start_offset,
-                            "high",
-                        ));
-                    }
-                    *searched_until = limit_abs.saturating_sub(JPEG_FOOTER.len() as u64 - 1);
-                }
-                CarveKind::Png => {
-                    if let Some(pos) = find_subslice(slice, PNG_FOOTER) {
-                        let end_abs = window_base + (start_idx + pos + PNG_FOOTER.len()) as u64;
-                        return Some(build_carved_file(
-                            CarveKind::Png,
-                            open.start_offset,
-                            end_abs - open.start_offset,
-                            "high",
-                        ));
-                    }
-                    *searched_until = limit_abs.saturating_sub(PNG_FOOTER.len() as u64 - 1);
-                }
-                CarveKind::Gif => {
-                    if let Some(pos) = find_subslice(slice, GIF_TRAILER) {
-                        let end_abs = window_base + (start_idx + pos + GIF_TRAILER.len()) as u64;
-                        return Some(build_carved_file(
-                            CarveKind::Gif,
-                            open.start_offset,
-                            end_abs - open.start_offset,
-                            "high",
-                        ));
-                    }
-                    *searched_until = limit_abs;
-                }
-                CarveKind::Pdf => {
-                    if let Some(pos) = find_subslice(slice, PDF_FOOTER) {
-                        let end_abs = window_base + (start_idx + pos + PDF_FOOTER.len()) as u64;
-                        return Some(build_carved_file(
-                            CarveKind::Pdf,
-                            open.start_offset,
-                            end_abs - open.start_offset,
-                            "high",
-                        ));
-                    }
-                    *searched_until = limit_abs.saturating_sub(PDF_FOOTER.len() as u64 - 1);
-                }
-                CarveKind::Zip | CarveKind::Docx | CarveKind::Xlsx | CarveKind::Pptx => {
-                    let mut scan_offset = 0usize;
-                    while let Some(rel) = find_subslice(&slice[scan_offset..], ZIP_EOCD) {
-                        let eocd_idx = start_idx + scan_offset + rel;
-                        if eocd_idx + ZIP_EOCD_MIN_BYTES <= window.len() {
-                            let comment_len =
-                                u16::from_le_bytes([window[eocd_idx + 20], window[eocd_idx + 21]])
-                                    as u64;
-                            let end_abs = (window_base + (eocd_idx + ZIP_EOCD_MIN_BYTES) as u64)
-                                .saturating_add(comment_len)
-                                .min(total_bytes);
-                            if end_abs <= max_end {
-                                return Some(build_carved_file(
-                                    open.kind,
-                                    open.start_offset,
-                                    end_abs - open.start_offset,
-                                    "high",
-                                ));
-                            }
-                        } else if window_end < total_bytes && window_end < max_end {
-                            // Keep EOCD candidate straddling chunk end in overlap for the next chunk.
-                            *searched_until = (window_base + eocd_idx as u64).max(footer_start_min);
-                            return None;
-                        }
-                        scan_offset += rel + 1;
-                    }
-                    *searched_until = limit_abs.saturating_sub((ZIP_EOCD_MIN_BYTES - 1) as u64);
-                }
-                _ => {}
-            }
-
-            if window_end >= max_end {
-                return Some(build_carved_file(
-                    open.kind,
-                    open.start_offset,
-                    capped_fallback_size(open.start_offset, total_bytes),
-                    "medium",
-                ));
-            }
-            None
-        }
-        OpenKindState::IsoBmff {
-            next_box_offset,
-            saw_media_box,
-        } => {
-            loop {
-                if *next_box_offset >= max_end {
-                    let size = if *saw_media_box {
-                        max_end - open.start_offset
-                    } else {
-                        capped_fallback_size(open.start_offset, total_bytes)
-                    };
-                    let conf = if *saw_media_box { "high" } else { "medium" };
-                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
-                }
-
-                if *next_box_offset + 8 > window_end {
-                    return None;
-                }
-
-                let idx = (*next_box_offset - window_base) as usize;
-                let raw_size = u32::from_be_bytes([
-                    window[idx],
-                    window[idx + 1],
-                    window[idx + 2],
-                    window[idx + 3],
-                ]);
-                let fourcc: [u8; 4] = [
-                    window[idx + 4],
-                    window[idx + 5],
-                    window[idx + 6],
-                    window[idx + 7],
-                ];
-
-                if !KNOWN_MP4_BOXES.contains(&fourcc) {
-                    let size = if *saw_media_box {
-                        (*next_box_offset - open.start_offset).max(1)
-                    } else {
-                        capped_fallback_size(open.start_offset, total_bytes)
-                    };
-                    let conf = if *saw_media_box { "high" } else { "medium" };
-                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
-                }
-
-                let box_size = if raw_size == 1 {
-                    if *next_box_offset + 16 > window_end {
-                        return None;
-                    }
-                    u64::from_be_bytes([
-                        window[idx + 8],
-                        window[idx + 9],
-                        window[idx + 10],
-                        window[idx + 11],
-                        window[idx + 12],
-                        window[idx + 13],
-                        window[idx + 14],
-                        window[idx + 15],
-                    ])
-                } else if raw_size == 0 {
-                    // Size 0 in ISO BMFF means the box extends to end of stream.
-                    let conf = if *saw_media_box { "high" } else { "medium" };
-                    let size = capped_fallback_size(open.start_offset, total_bytes);
-                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
-                } else {
-                    u64::from(raw_size)
-                };
-
-                let min_hdr = if raw_size == 1 { 16 } else { 8 };
-                if box_size < min_hdr {
-                    let size = if *saw_media_box {
-                        (*next_box_offset - open.start_offset).max(1)
-                    } else {
-                        capped_fallback_size(open.start_offset, total_bytes)
-                    };
-                    let conf = if *saw_media_box { "high" } else { "medium" };
-                    return Some(build_carved_file(open.kind, open.start_offset, size, conf));
-                }
-
-                if matches!(&fourcc, b"moov" | b"mdat" | b"moof") {
-                    *saw_media_box = true;
-                }
-                *next_box_offset = next_box_offset.saturating_add(box_size);
-            }
-        }
-        OpenKindState::Riff => {
-            if open.start_offset + 12 > window_end {
-                return if window_end >= total_bytes {
-                    Some(build_carved_file(
-                        open.kind,
-                        open.start_offset,
-                        capped_fallback_size(open.start_offset, total_bytes),
-                        "medium",
-                    ))
-                } else {
-                    None
-                };
-            }
-            let idx = (open.start_offset - window_base) as usize;
-            let riff_size = u32::from_le_bytes([
-                window[idx + 4],
-                window[idx + 5],
-                window[idx + 6],
-                window[idx + 7],
-            ]);
-            let total_riff = 8u64.saturating_add(u64::from(riff_size));
-            let remaining = total_bytes.saturating_sub(open.start_offset);
-            if riff_size >= 4 && total_riff <= remaining && total_riff <= MAX_CARVE_CAP_BYTES {
-                Some(build_carved_file(
-                    open.kind,
-                    open.start_offset,
-                    total_riff,
-                    "high",
-                ))
-            } else {
-                Some(build_carved_file(
-                    open.kind,
-                    open.start_offset,
-                    capped_fallback_size(open.start_offset, total_bytes),
-                    "medium",
-                ))
-            }
-        }
-        OpenKindState::Bmp => {
-            if open.start_offset + 6 > window_end {
-                return if window_end >= total_bytes {
-                    Some(build_carved_file(
-                        CarveKind::Bmp,
-                        open.start_offset,
-                        capped_fallback_size(open.start_offset, total_bytes),
-                        "medium",
-                    ))
-                } else {
-                    None
-                };
-            }
-            let idx = (open.start_offset - window_base) as usize;
-            let file_size = u64::from(u32::from_le_bytes([
-                window[idx + 2],
-                window[idx + 3],
-                window[idx + 4],
-                window[idx + 5],
-            ]));
-            let remaining = total_bytes.saturating_sub(open.start_offset);
-            if file_size >= 14 && file_size <= remaining && file_size <= MAX_CARVE_CAP_BYTES {
-                Some(build_carved_file(
-                    CarveKind::Bmp,
-                    open.start_offset,
-                    file_size,
-                    "high",
-                ))
-            } else {
-                Some(build_carved_file(
-                    CarveKind::Bmp,
-                    open.start_offset,
-                    capped_fallback_size(open.start_offset, total_bytes),
-                    "medium",
-                ))
-            }
-        }
-        OpenKindState::SevenZ => {
-            if open.start_offset + 32 > window_end {
-                return if window_end >= total_bytes {
-                    Some(build_carved_file(
-                        CarveKind::SevenZ,
-                        open.start_offset,
-                        capped_fallback_size(open.start_offset, total_bytes),
-                        "medium",
-                    ))
-                } else {
-                    None
-                };
-            }
-            let idx = (open.start_offset - window_base) as usize;
-            let next_offset = u64::from_le_bytes([
-                window[idx + 12],
-                window[idx + 13],
-                window[idx + 14],
-                window[idx + 15],
-                window[idx + 16],
-                window[idx + 17],
-                window[idx + 18],
-                window[idx + 19],
-            ]);
-            let next_size = u64::from_le_bytes([
-                window[idx + 20],
-                window[idx + 21],
-                window[idx + 22],
-                window[idx + 23],
-                window[idx + 24],
-                window[idx + 25],
-                window[idx + 26],
-                window[idx + 27],
-            ]);
-            let remaining = total_bytes.saturating_sub(open.start_offset);
-            if let Some(total_7z) = 32u64
-                .checked_add(next_offset)
-                .and_then(|v| v.checked_add(next_size))
-                && next_size > 0
-                && total_7z <= remaining
-                && total_7z <= MAX_CARVE_CAP_BYTES
-            {
-                return Some(build_carved_file(
-                    CarveKind::SevenZ,
-                    open.start_offset,
-                    total_7z,
-                    "high",
-                ));
-            }
-            Some(build_carved_file(
-                CarveKind::SevenZ,
-                open.start_offset,
-                capped_fallback_size(open.start_offset, total_bytes),
-                "medium",
-            ))
-        }
-        OpenKindState::Sqlite => {
-            let probe_end = open.start_offset + SQLITE_HEADER_PROBE_BYTES as u64;
-            if probe_end > window_end {
-                if window_end >= total_bytes {
-                    return Some(build_carved_file(
-                        CarveKind::Sqlite,
-                        open.start_offset,
-                        capped_fallback_size(open.start_offset, total_bytes),
-                        "medium",
-                    ));
-                }
-                return None;
-            }
-
-            let idx = (open.start_offset - window_base) as usize;
-            let raw_page_size = u16::from_be_bytes([window[idx + 16], window[idx + 17]]);
-            let page_size = if raw_page_size == 1 {
-                65_536u64
-            } else {
-                u64::from(raw_page_size)
-            };
-            let page_count = u64::from(u32::from_be_bytes([
-                window[idx + 28],
-                window[idx + 29],
-                window[idx + 30],
-                window[idx + 31],
-            ]));
-
-            let valid_page_size =
-                (512..=65_536).contains(&page_size) && page_size.is_power_of_two();
-            if valid_page_size && page_count > 0 {
-                let db_bytes = page_size.saturating_mul(page_count);
-                if db_bytes <= total_bytes.saturating_sub(open.start_offset)
-                    && db_bytes <= MAX_CARVE_CAP_BYTES
-                {
-                    return Some(build_carved_file(
-                        CarveKind::Sqlite,
-                        open.start_offset,
-                        db_bytes,
-                        "high",
-                    ));
-                }
-            }
-
-            Some(build_carved_file(
-                CarveKind::Sqlite,
-                open.start_offset,
-                capped_fallback_size(open.start_offset, total_bytes),
-                "medium",
-            ))
-        }
-        OpenKindState::Fallback => Some(build_carved_file(
-            open.kind,
-            open.start_offset,
-            capped_fallback_size(open.start_offset, total_bytes),
-            "medium",
-        )),
-    }
-}
-
-fn detect_sector_signature(sector: &[u8], enabled: EnabledTypes) -> Option<OpenCarve> {
-    let candidate = if sector.starts_with(JPEG_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Jpeg,
-            start_offset: 0,
-            state: OpenKindState::Footer { searched_until: 0 },
-        })
-    } else if sector.starts_with(PNG_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Png,
-            start_offset: 0,
-            state: OpenKindState::Footer { searched_until: 0 },
-        })
-    } else if sector.len() >= 14
-        && (sector.starts_with(GIF87_HEADER) || sector.starts_with(GIF89_HEADER))
-    {
-        Some(OpenCarve {
-            kind: CarveKind::Gif,
-            start_offset: 0,
-            state: OpenKindState::Footer { searched_until: 0 },
-        })
-    } else if sector.len() >= 12 && &sector[0..4] == b"RIFF" {
-        match &sector[8..12] {
-            b"WEBP" => Some(OpenCarve {
-                kind: CarveKind::Webp,
-                start_offset: 0,
-                state: OpenKindState::Riff,
-            }),
-            b"AVI " => Some(OpenCarve {
-                kind: CarveKind::Avi,
-                start_offset: 0,
-                state: OpenKindState::Riff,
-            }),
-            b"WAVE" => Some(OpenCarve {
-                kind: CarveKind::Wav,
-                start_offset: 0,
-                state: OpenKindState::Riff,
-            }),
-            _ => None,
-        }
-    } else if sector.len() >= 14 && sector.starts_with(BMP_HEADER) {
-        let bmp_size = u32::from_le_bytes([sector[2], sector[3], sector[4], sector[5]]);
-        if (14..=256 * 1024 * 1024).contains(&bmp_size) {
-            Some(OpenCarve {
-                kind: CarveKind::Bmp,
-                start_offset: 0,
-                state: OpenKindState::Bmp,
-            })
-        } else {
-            None
-        }
-    } else if sector.starts_with(TIFF_LE_HEADER) || sector.starts_with(TIFF_BE_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Tiff,
-            start_offset: 0,
-            state: OpenKindState::Fallback,
-        })
-    } else if sector.starts_with(PDF_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Pdf,
-            start_offset: 0,
-            state: OpenKindState::Footer { searched_until: 0 },
-        })
-    } else if sector.starts_with(ZIP_HEADER) {
-        let probe = &sector[..sector.len().min(512)];
-        let kind = if find_subslice(probe, b"word/").is_some() {
-            CarveKind::Docx
-        } else if find_subslice(probe, b"xl/").is_some() {
-            CarveKind::Xlsx
-        } else if find_subslice(probe, b"ppt/").is_some() {
-            CarveKind::Pptx
-        } else {
-            CarveKind::Zip
-        };
-        Some(OpenCarve {
-            kind,
-            start_offset: 0,
-            state: OpenKindState::Footer { searched_until: 0 },
-        })
-    } else if sector.starts_with(SEVEN_Z_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::SevenZ,
-            start_offset: 0,
-            state: OpenKindState::SevenZ,
-        })
-    } else if sector.starts_with(RAR_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Rar,
-            start_offset: 0,
-            state: OpenKindState::Fallback,
-        })
-    } else if sector.len() >= 12 && &sector[4..8] == b"ftyp" {
-        let box_size = u32::from_be_bytes([sector[0], sector[1], sector[2], sector[3]]);
-        let brand_ok = sector[8..12].iter().all(|&b| (0x20..=0x7E).contains(&b));
-        if (12..=4096).contains(&box_size) && brand_ok {
-            let kind = if &sector[8..12] == b"qt  " {
-                CarveKind::Mov
-            } else {
-                CarveKind::Mp4
-            };
-            Some(OpenCarve {
-                kind,
-                start_offset: 0,
-                state: OpenKindState::IsoBmff {
-                    next_box_offset: u64::from(box_size),
-                    saw_media_box: false,
-                },
-            })
-        } else {
-            None
-        }
-    } else if sector.starts_with(MKV_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Mkv,
-            start_offset: 0,
-            state: OpenKindState::Fallback,
-        })
-    } else if sector.starts_with(MP3_ID3_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Mp3,
-            start_offset: 0,
-            state: OpenKindState::Fallback,
-        })
-    } else if sector.starts_with(FLAC_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Flac,
-            start_offset: 0,
-            state: OpenKindState::Fallback,
-        })
-    } else if sector.starts_with(SQLITE_HEADER) {
-        Some(OpenCarve {
-            kind: CarveKind::Sqlite,
-            start_offset: 0,
-            state: OpenKindState::Sqlite,
-        })
-    } else {
-        None
+) -> Option<u64> {
+    let marker: &[u8] = match kind {
+        CarveKind::Bmp => return None,
+        CarveKind::Jpeg => JPEG_FOOTER,
+        CarveKind::Png => PNG_FOOTER,
+        CarveKind::Pdf => PDF_FOOTER,
+        _ if kind.is_zip_based() => ZIP_EOCD,
+        _ => &[],
     };
-
-    candidate.filter(|c| enabled.is_enabled(c.kind))
+    let remaining = total_bytes - start;
+    if !marker.is_empty() {
+        let limit = start + MAX_MARKER_SEARCH_BYTES.min(remaining);
+        if let Some(at) = probe.find(start + 4, limit, marker) {
+            let tail = if kind.is_zip_based() {
+                22
+            } else {
+                marker.len()
+            };
+            return Some((at + tail as u64 - start).min(remaining));
+        }
+    }
+    let guess = match kind {
+        CarveKind::Flac => probe
+            .flac_upper_bound(start)
+            .unwrap_or(FALLBACK_CARVE_BYTES),
+        CarveKind::Mp4 | CarveKind::Mov | CarveKind::Avi | CarveKind::Mkv => FALLBACK_VIDEO_BYTES,
+        _ => FALLBACK_CARVE_BYTES,
+    };
+    Some(guess.min(remaining))
 }
 
-/// Scans `block_dev` in streaming aligned 1 MiB chunks at sector boundaries for deleted-file signatures.
+/// Scans `block_dev` for file signatures at sector boundaries and measures each file found.
 ///
-/// Respects `file_types` (empty = all 6 types), `max_results`, and cooperative `cancel`.
+/// `file_types` holds formats or categories (empty selects all). Bad sectors are skipped and
+/// counted. Cancelling returns what was found so far.
 pub fn scan_block_device<D: BlockDevice, F: FnMut(RecoveryProgressEvent)>(
     device: &StorageDevice,
     block_dev: &mut D,
@@ -1038,229 +452,126 @@ pub fn scan_block_device<D: BlockDevice, F: FnMut(RecoveryProgressEvent)>(
     mut on_progress: F,
 ) -> Result<RecoveryScanReport, String> {
     let (sector_size, total_bytes) = validate_block_geometry(device, block_dev)?;
-    let enabled = EnabledTypes::from_filter(file_types);
+    let enabled = enabled_kinds(file_types);
     let started = Instant::now();
-
-    if cancel.load(Ordering::SeqCst) {
-        on_progress(RecoveryProgressEvent {
-            phase: RecoveryPhase::Cancelled,
-            percent: 0.0,
-            scanned_bytes: 0,
-            total_bytes,
-            files_found: 0,
-        });
-        return Ok(RecoveryScanReport {
-            device_id: device.id.clone(),
-            scanned_bytes: 0,
-            files: Vec::new(),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            cancelled: true,
-            summary: format!(
-                "Recovery scan cancelled for '{}' before starting",
-                device.id
-            ),
-        });
-    }
-
-    if !enabled.any() || max_results == 0 {
-        on_progress(RecoveryProgressEvent {
-            phase: RecoveryPhase::Complete,
-            percent: 100.0,
-            scanned_bytes: 0,
-            total_bytes,
-            files_found: 0,
-        });
-        return Ok(RecoveryScanReport {
-            device_id: device.id.clone(),
-            scanned_bytes: 0,
-            files: Vec::new(),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            cancelled: false,
-            summary: format!("Recovery scan completed for '{}': 0 files found", device.id),
-        });
-    }
-
-    let max_results_usize = max_results as usize;
+    let limit = max_results as usize;
     let sec_usize = sector_size as usize;
     let chunk_bytes = select_chunk_bytes(total_bytes, sector_size);
     let mut read_buf = AlignedBuf::new(chunk_bytes, sec_usize)?;
-    let mut tail: Vec<u8> = Vec::with_capacity(CHUNK_TAIL_OVERLAP);
-    let mut window: Vec<u8> = Vec::with_capacity(CHUNK_TAIL_OVERLAP + chunk_bytes);
-
-    let mut results: Vec<RecoverableFile> = Vec::new();
-    let mut open_carves: Vec<OpenCarve> = Vec::new();
-    let mut skip_until_offset: u64 = 0;
+    let mut cache = ProbeCache::new(sec_usize)?;
+    let mut salvage = SalvageReader::default();
+    let mut files: Vec<RecoverableFile> = Vec::new();
     let mut offset: u64 = 0;
+    // End of the last file whose extent is certain. Nothing new starts before it.
+    let mut skip_until: u64 = 0;
+    let mut cancelled = cancel.load(Ordering::SeqCst);
 
-    while offset < total_bytes && results.len() < max_results_usize {
-        if cancel.load(Ordering::SeqCst) {
-            on_progress(RecoveryProgressEvent {
-                phase: RecoveryPhase::Cancelled,
-                percent: (offset as f64 / total_bytes as f64) * 100.0,
-                scanned_bytes: offset,
-                total_bytes,
-                files_found: results.len() as u32,
-            });
-            finalize_results(&mut results, max_results_usize);
-            return Ok(RecoveryScanReport {
-                device_id: device.id.clone(),
-                scanned_bytes: offset,
-                files: results,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cancelled: true,
-                summary: format!(
-                    "Recovery scan cancelled for '{}' after {offset}/{total_bytes} bytes",
-                    device.id
-                ),
-            });
-        }
-
+    while !cancelled && !enabled.is_empty() && offset < total_bytes && files.len() < limit {
         let len = (chunk_bytes as u64).min(total_bytes - offset) as usize;
-        block_dev.read_at(offset, &mut read_buf.as_mut_slice()[..len])?;
-        let chunk = &read_buf.as_slice()[..len];
+        salvage.read(block_dev, offset, &mut read_buf.as_mut_slice()[..len])?;
 
-        let window_base = offset - tail.len() as u64;
-        window.clear();
-        window.extend_from_slice(&tail);
-        window.extend_from_slice(chunk);
-
-        // First advance open carves carried over from earlier chunks.
-        let mut still_open = Vec::with_capacity(open_carves.len());
-        for mut open in open_carves.drain(..) {
-            if results.len() >= max_results_usize {
-                break;
+        for rel in (0..len).step_by(sec_usize) {
+            let start = offset + rel as u64;
+            if start < skip_until {
+                continue;
             }
-            if let Some(done) = try_advance_open_carve(&mut open, &window, window_base, total_bytes)
+            let Some(kind) = detect_signature(&read_buf.as_slice()[rel..rel + sec_usize]) else {
+                continue;
+            };
+            // An archive's real type is only known once its entries have been read.
+            let wanted = |kind: CarveKind| enabled.contains(&kind);
+            if !wanted(kind)
+                && !(kind == CarveKind::Zip && enabled.iter().any(|k| k.is_zip_based()))
             {
-                if done.confidence == "high" {
-                    skip_until_offset = skip_until_offset.max(done.offset_bytes + done.size_bytes);
-                }
-                results.push(done);
-            } else {
-                still_open.push(open);
-            }
-        }
-        open_carves = still_open;
-
-        // Scan each sector boundary in this chunk for new signatures.
-        let mut rel = 0usize;
-        while rel < len && results.len() < max_results_usize {
-            let abs_pos = offset + rel as u64;
-            if abs_pos < skip_until_offset {
-                rel += sec_usize;
                 continue;
             }
 
-            let sector_slice = &chunk[rel..rel + sec_usize];
-            if let Some(mut candidate) = detect_sector_signature(sector_slice, enabled) {
-                candidate.start_offset = abs_pos;
-                match &mut candidate.state {
-                    OpenKindState::Footer { searched_until } => {
-                        *searched_until = abs_pos + candidate.kind.header_len() as u64;
+            let mut probe = Probe::new(block_dev, &mut cache, total_bytes, cancel);
+            let (kind, size, confidence) = match probe.measure(kind, start) {
+                Some(Measured {
+                    kind,
+                    size,
+                    end_seen,
+                }) => {
+                    if end_seen || size <= MAX_BLIND_SKIP_BYTES {
+                        skip_until = start + size;
                     }
-                    OpenKindState::IsoBmff {
-                        next_box_offset, ..
-                    } => {
-                        *next_box_offset += abs_pos;
-                    }
-                    OpenKindState::Riff
-                    | OpenKindState::Bmp
-                    | OpenKindState::SevenZ
-                    | OpenKindState::Sqlite
-                    | OpenKindState::Fallback => {}
+                    (kind, size, "high")
                 }
-
-                // If an earlier open carve of the same type hasn't closed, finalize it as medium.
-                if let Some(prev_idx) = open_carves.iter().position(|c| c.kind == candidate.kind) {
-                    let prev = open_carves.remove(prev_idx);
-                    if results.len() < max_results_usize {
-                        results.push(build_carved_file(
-                            prev.kind,
-                            prev.start_offset,
-                            capped_fallback_size(prev.start_offset, abs_pos),
-                            "medium",
-                        ));
-                    }
-                }
-
-                if results.len() >= max_results_usize {
-                    break;
-                }
-
-                if let Some(done) =
-                    try_advance_open_carve(&mut candidate, &window, window_base, total_bytes)
-                {
-                    if done.confidence == "high" {
-                        skip_until_offset =
-                            skip_until_offset.max(done.offset_bytes + done.size_bytes);
-                    }
-                    results.push(done);
-                } else if open_carves.len() < MAX_OPEN_CARVES {
-                    open_carves.push(candidate);
-                }
+                None => match estimate_size(&mut probe, kind, start, total_bytes) {
+                    Some(size) => (kind, size, "medium"),
+                    None => continue,
+                },
+            };
+            if cancel.load(Ordering::SeqCst) {
+                break;
             }
-
-            rel += sec_usize;
+            if !wanted(kind) {
+                continue;
+            }
+            files.push(RecoverableFile {
+                id: format!("rec-{:04}", files.len() + 1),
+                file_type: kind.file_type().to_string(),
+                category: kind.category().to_string(),
+                extension: kind.extension().to_string(),
+                offset_bytes: start,
+                size_bytes: size,
+                confidence: confidence.to_string(),
+                ..Default::default()
+            });
+            if files.len() >= limit {
+                break;
+            }
         }
 
-        tail.clear();
-        let keep = window.len().min(CHUNK_TAIL_OVERLAP);
-        tail.extend_from_slice(&window[window.len() - keep..]);
-        offset += len as u64;
-
+        // Jump over a file that was already read in full while measuring it.
+        offset = (offset + len as u64).max(skip_until / sector_size * sector_size);
+        cancelled = cancel.load(Ordering::SeqCst);
         on_progress(RecoveryProgressEvent {
             phase: RecoveryPhase::Scanning,
             percent: (offset as f64 / total_bytes as f64) * 100.0,
             scanned_bytes: offset,
             total_bytes,
-            files_found: results.len() as u32,
+            files_found: files.len() as u32,
         });
     }
 
-    // Finalize any open carves that reached EOF without a footer as medium-confidence.
-    for open in open_carves.drain(..) {
-        if results.len() >= max_results_usize {
-            break;
-        }
-        results.push(build_carved_file(
-            open.kind,
-            open.start_offset,
-            capped_fallback_size(open.start_offset, total_bytes),
-            "medium",
-        ));
-    }
-
-    finalize_results(&mut results, max_results_usize);
-    let elapsed = started.elapsed();
-
+    let limit_reached = !cancelled && limit > 0 && files.len() >= limit && offset < total_bytes;
     on_progress(RecoveryProgressEvent {
-        phase: RecoveryPhase::Complete,
-        percent: 100.0,
+        phase: if cancelled {
+            RecoveryPhase::Cancelled
+        } else {
+            RecoveryPhase::Complete
+        },
+        percent: if cancelled {
+            (offset as f64 / total_bytes as f64) * 100.0
+        } else {
+            100.0
+        },
         scanned_bytes: offset,
         total_bytes,
-        files_found: results.len() as u32,
+        files_found: files.len() as u32,
     });
 
+    let count = files.len();
     Ok(RecoveryScanReport {
         device_id: device.id.clone(),
         scanned_bytes: offset,
-        files: results.clone(),
-        elapsed_ms: elapsed.as_millis() as u64,
-        cancelled: false,
-        summary: format!(
-            "Scanned {offset} bytes on '{}': found {} recoverable file(s)",
-            device.id,
-            results.len()
-        ),
+        files,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cancelled,
+        limit_reached,
+        unreadable_bytes: salvage.unreadable_bytes,
+        summary: if cancelled {
+            format!("Scan cancelled. {count} file(s) found before it stopped.")
+        } else if limit_reached {
+            format!(
+                "Stopped at the limit of {count} files. Raise the limit to scan the rest of the disk."
+            )
+        } else {
+            format!("Scan complete. {count} file(s) found.")
+        },
     })
-}
-
-fn finalize_results(results: &mut Vec<RecoverableFile>, max_results: usize) {
-    results.sort_by_key(|f| f.offset_bytes);
-    results.truncate(max_results);
-    for (idx, item) in results.iter_mut().enumerate() {
-        item.id = format!("rec-{:04}", idx + 1);
-    }
 }
 
 fn sanitize_extension(raw: &str) -> String {
@@ -1278,14 +589,150 @@ fn sanitize_extension(raw: &str) -> String {
     }
 }
 
-/// Safely extracts carved `items` from `block_dev` into `output_dir`.
+/// Atomically creates a new, empty `recovery-<unix seconds>[-n]` folder inside `base`.
+fn create_run_dir(base: &Path) -> Result<PathBuf, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for attempt in 1..=10_000u32 {
+        let name = if attempt == 1 {
+            format!("recovery-{stamp}")
+        } else {
+            format!("recovery-{stamp}-{attempt}")
+        };
+        let candidate = base.join(name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed to create recovery run folder '{}': {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not find a free recovery folder name in '{}'",
+        base.display()
+    ))
+}
+
+/// Streams the contents of `item` to `sink`, up to `limit` bytes.
+pub(crate) fn read_item<D: BlockDevice>(
+    block_dev: &mut D,
+    item: &RecoverableFile,
+    limit: u64,
+    salvage: &mut SalvageReader,
+    mut sink: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut remaining = item.size_bytes.min(limit);
+    if let Some(data) = &item.inline_data {
+        return sink(&data[..data.len().min(remaining as usize)]);
+    }
+
+    let sector_size = u64::from(block_dev.sector_size());
+    let addressable = block_dev.size_bytes() / sector_size * sector_size;
+    let chunk_bytes = select_chunk_bytes(addressable, sector_size);
+    let mut buf = AlignedBuf::new(chunk_bytes, sector_size as usize)?;
+    let whole = [FileExtent {
+        offset_bytes: Some(item.offset_bytes),
+        length_bytes: item.size_bytes,
+    }];
+    let extents = if item.extents.is_empty() {
+        &whole[..]
+    } else {
+        &item.extents[..]
+    };
+
+    for extent in extents {
+        let mut left = extent.length_bytes.min(remaining);
+        remaining -= left;
+        let Some(mut at) = extent.offset_bytes else {
+            buf.as_mut_slice().fill(0);
+            while left > 0 {
+                let n = left.min(chunk_bytes as u64);
+                sink(&buf.as_slice()[..n as usize])?;
+                left -= n;
+            }
+            continue;
+        };
+        if at.checked_add(left).is_none_or(|end| end > addressable) {
+            return Err("its data lies past the end of the disk".to_string());
+        }
+        while left > 0 {
+            let start = at / sector_size * sector_size;
+            let skip = (at - start) as usize;
+            let span = (skip as u64 + left)
+                .div_ceil(sector_size)
+                .saturating_mul(sector_size)
+                .min(chunk_bytes as u64) as usize;
+            salvage.read(block_dev, start, &mut buf.as_mut_slice()[..span])?;
+            let n = left.min((span - skip) as u64);
+            sink(&buf.as_slice()[skip..skip + n as usize])?;
+            at += n;
+            left -= n;
+        }
+    }
+    if remaining > 0 {
+        return Err("part of its data could not be located".to_string());
+    }
+    Ok(())
+}
+
+/// Picks an unused path in `run_dir` for `item`, keeping its original name and folder if known.
+fn create_output_file(
+    run_dir: &Path,
+    item: &RecoverableFile,
+    index: usize,
+) -> Result<(PathBuf, fs::File), String> {
+    let mut dir = run_dir.to_path_buf();
+    for part in item.folder.iter().flat_map(|f| f.split(['/', '\\'])) {
+        if !part.is_empty() {
+            dir.push(wizard::sanitize_restore_basename(part, 0));
+        }
+    }
+    create_dir_all(&dir).map_err(|err| format!("cannot create '{}': {err}", dir.display()))?;
+    let name = match &item.name {
+        Some(name) => wizard::sanitize_restore_basename(name, index),
+        None => format!(
+            "recovered_{index:04}.{}",
+            sanitize_extension(&item.extension)
+        ),
+    };
+    let as_path = Path::new(&name);
+    let stem = as_path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = as_path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for attempt in 1..=10_000u32 {
+        let path = if attempt == 1 {
+            dir.join(&name)
+        } else {
+            dir.join(format!("{stem} ({attempt}){ext}"))
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("cannot create '{}': {err}", path.display())),
+        }
+    }
+    Err(format!("no free name for '{name}'"))
+}
+
+/// Saves `items` from `block_dev` into a new subfolder of `output_dir`.
 ///
-/// Refuses to write if `output_dir` is empty or located on any mount point of `device`.
-pub fn extract_carved_files<D: BlockDevice>(
+/// Refuses an `output_dir` that is empty or on `device` itself. Earlier recoveries are never
+/// overwritten. A file that cannot be saved is reported in `failed` and the rest continue.
+pub fn extract_carved_files<D: BlockDevice, F: FnMut(RecoveryProgressEvent)>(
     device: &StorageDevice,
     block_dev: &mut D,
     items: &[RecoverableFile],
     output_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
 ) -> Result<RecoveryExtractReport, String> {
     let out_str = output_dir.to_string_lossy().into_owned();
     if out_str.trim().is_empty() {
@@ -1298,93 +745,126 @@ pub fn extract_carved_files<D: BlockDevice>(
             device.id
         ));
     }
-
-    let (sector_size, addressable_bytes) = validate_block_geometry(device, block_dev)?;
+    validate_block_geometry(device, block_dev)?;
     create_dir_all(output_dir).map_err(|err| {
         format!(
             "Failed to create recovery output directory '{}': {err}",
             output_dir.display()
         )
     })?;
+    let run_dir = create_run_dir(output_dir)?;
 
-    let sec_usize = sector_size as usize;
-    let chunk_bytes = select_chunk_bytes(addressable_bytes, sector_size);
-    let mut buf = AlignedBuf::new(chunk_bytes, sec_usize)?;
-
+    let total_bytes = items
+        .iter()
+        .fold(0u64, |n, i| n.saturating_add(i.size_bytes));
+    let mut salvage = SalvageReader::default();
     let mut saved_paths = Vec::with_capacity(items.len());
-    let mut total_bytes_recovered: u64 = 0;
+    let mut failed = Vec::new();
+    let mut bytes_saved: u64 = 0;
+    let mut bytes_done: u64 = 0;
+    let mut cancelled = false;
 
     for (index, item) in items.iter().enumerate() {
-        if item.size_bytes == 0 {
-            return Err(format!(
-                "Cannot extract zero-byte item '{}' at offset {}",
-                item.id, item.offset_bytes
-            ));
+        cancelled = cancel.load(Ordering::SeqCst);
+        if cancelled {
+            break;
         }
-
-        let item_end = item
-            .offset_bytes
-            .checked_add(item.size_bytes)
-            .ok_or_else(|| format!("Offset overflow extracting item '{}'", item.id))?;
-        let aligned_start = (item.offset_bytes / sector_size) * sector_size;
-        let aligned_end = item_end.div_ceil(sector_size) * sector_size;
-        if aligned_end > addressable_bytes {
-            return Err(format!(
-                "Item '{}' range [{}..{}) exceeds addressable device size {addressable_bytes}",
-                item.id, item.offset_bytes, item_end
-            ));
-        }
-
-        let ext = sanitize_extension(&item.extension);
-        let file_name = format!("recovered_{index:04}.{ext}");
-        let dest_path = output_dir.join(&file_name);
-        let mut out_file = File::create(&dest_path).map_err(|err| {
-            format!(
-                "Failed to create recovered file '{}': {err}",
-                dest_path.display()
-            )
-        })?;
-
-        let mut read_pos = aligned_start;
-        while read_pos < aligned_end {
-            let to_read = (chunk_bytes as u64).min(aligned_end - read_pos) as usize;
-            block_dev.read_at(read_pos, &mut buf.as_mut_slice()[..to_read])?;
-
-            let slice_start = item.offset_bytes.saturating_sub(read_pos) as usize;
-            let slice_end = (item_end - read_pos).min(to_read as u64) as usize;
-            if slice_end > slice_start {
-                out_file
-                    .write_all(&buf.as_slice()[slice_start..slice_end])
-                    .map_err(|err| {
-                        format!(
-                            "Failed writing recovered file '{}': {err}",
-                            dest_path.display()
-                        )
-                    })?;
+        let label = item.name.as_deref().unwrap_or(&item.id);
+        let (path, mut file) = match create_output_file(&run_dir, item, index) {
+            Ok(created) => created,
+            Err(err) => {
+                failed.push(format!("{label}: {err}"));
+                continue;
             }
-            read_pos += to_read as u64;
+        };
+
+        let mut write_failed = false;
+        let mut file_bytes = 0u64;
+        let result = read_item(block_dev, item, u64::MAX, &mut salvage, |data| {
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                return Err("cancelled".to_string());
+            }
+            file.write_all(data).map_err(|err| {
+                write_failed = true;
+                format!("cannot write the file: {err}")
+            })?;
+            file_bytes += data.len() as u64;
+            on_progress(RecoveryProgressEvent {
+                phase: RecoveryPhase::Extracting,
+                percent: ((bytes_done + file_bytes) as f64 / total_bytes.max(1) as f64) * 100.0,
+                scanned_bytes: bytes_done + file_bytes,
+                total_bytes,
+                files_found: saved_paths.len() as u32,
+            });
+            Ok(())
+        })
+        .and_then(|()| {
+            file.sync_all().map_err(|err| {
+                write_failed = true;
+                format!("cannot finish writing the file: {err}")
+            })
+        });
+        drop(file);
+        bytes_done = bytes_done.saturating_add(item.size_bytes);
+
+        match result {
+            Ok(()) => {
+                bytes_saved += file_bytes;
+                saved_paths.push(path.to_string_lossy().into_owned());
+            }
+            Err(err) => {
+                // Do not leave a partial file that looks recovered.
+                let _ = fs::remove_file(&path);
+                if cancelled {
+                    break;
+                }
+                failed.push(format!("{label}: {err}"));
+                // A full or missing target disk would fail every other file too.
+                if write_failed {
+                    let left = items.len() - index - 1;
+                    if left > 0 {
+                        failed.push(format!("{left} more file(s) were not attempted"));
+                    }
+                    break;
+                }
+            }
         }
-
-        out_file.sync_all().map_err(|err| {
-            format!(
-                "Failed syncing recovered file '{}': {err}",
-                dest_path.display()
-            )
-        })?;
-
-        total_bytes_recovered += item.size_bytes;
-        saved_paths.push(dest_path.to_string_lossy().into_owned());
     }
 
     let recovered_count = saved_paths.len() as u32;
+    on_progress(RecoveryProgressEvent {
+        phase: if cancelled {
+            RecoveryPhase::Cancelled
+        } else {
+            RecoveryPhase::Complete
+        },
+        percent: if cancelled {
+            (bytes_done as f64 / total_bytes.max(1) as f64) * 100.0
+        } else {
+            100.0
+        },
+        scanned_bytes: bytes_done,
+        total_bytes,
+        files_found: recovered_count,
+    });
     Ok(RecoveryExtractReport {
-        output_dir: out_str,
+        output_dir: run_dir.to_string_lossy().into_owned(),
         recovered_count,
-        total_bytes_recovered,
+        total_bytes_recovered: bytes_saved,
         saved_paths,
+        failed,
+        unreadable_bytes: salvage.unreadable_bytes,
+        cancelled,
         summary: format!(
-            "Extracted {recovered_count} file(s) ({total_bytes_recovered} bytes) to '{}'",
-            output_dir.display()
+            "{} {recovered_count} of {} file(s) to '{}'",
+            if cancelled {
+                "Cancelled after saving"
+            } else {
+                "Saved"
+            },
+            items.len(),
+            run_dir.display()
         ),
     })
 }
@@ -1405,6 +885,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: mounts,
+            stable_id: None,
         }
     }
 
@@ -1428,28 +909,62 @@ mod tests {
         ))
     }
 
+    fn jpeg_file(body: usize) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xDA, 0, 8, 0, 0, 0, 0, 0, 0];
+        out.resize(out.len() + body, 0x11);
+        out.extend_from_slice(JPEG_FOOTER);
+        out
+    }
+
+    fn png_file(body: u32) -> Vec<u8> {
+        let mut out = PNG_HEADER.to_vec();
+        for (len, name) in [(13, b"IHDR"), (body, b"IDAT")] {
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(name);
+            out.resize(out.len() + len as usize + 4, 0x22);
+        }
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(PNG_FOOTER);
+        out
+    }
+
+    fn zip_file(name: &[u8], body: usize) -> Vec<u8> {
+        let mut out = ZIP_HEADER.to_vec();
+        out.extend_from_slice(&[0; 14]);
+        out.extend_from_slice(&(body as u32).to_le_bytes());
+        out.extend_from_slice(&(body as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&[0; 2]);
+        out.extend_from_slice(name);
+        out.resize(out.len() + body, 0x33);
+        out.extend_from_slice(ZIP_EOCD);
+        out.extend_from_slice(&[0; 18]);
+        out
+    }
+
+    fn save_all(
+        device: &StorageDevice,
+        dev: &mut impl BlockDevice,
+        items: &[RecoverableFile],
+        out: &Path,
+    ) -> Result<RecoveryExtractReport, String> {
+        extract_carved_files(device, dev, items, out, &AtomicBool::new(false), |_| {})
+    }
+
     #[test]
     fn carves_and_extracts_jpeg_png_pdf_and_zip_byte_for_byte() {
         let size = 256 * 1024u64;
         let device = test_device(size, vec![]);
         let mut sim = SimBlockDevice::new(size, 512, FaultMode::Healthy);
 
-        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
-        jpeg.extend_from_slice(&[0x11; 640]);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
-
-        let mut png = PNG_HEADER.to_vec();
-        png.extend_from_slice(&[0x22; 900]);
-        png.extend_from_slice(PNG_FOOTER);
+        let jpeg = jpeg_file(640);
+        let png = png_file(900);
 
         let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
         pdf.extend_from_slice(&[b'A'; 300]);
         pdf.extend_from_slice(b"\n%%EOF");
 
-        let mut zip = ZIP_HEADER.to_vec();
-        zip.extend_from_slice(&[0x33; 700]);
-        zip.extend_from_slice(ZIP_EOCD);
-        zip.extend_from_slice(&[0u8; 18]);
+        let zip = zip_file(b"a.txt", 700);
 
         write_bytes_at_sector(&mut sim, 4096, &jpeg);
         write_bytes_at_sector(&mut sim, 16384, &png);
@@ -1490,7 +1005,7 @@ mod tests {
         assert_eq!(scan.files[3].confidence, "high");
 
         let out_dir = temp_output_dir("extract_all");
-        let extract = extract_carved_files(&device, &mut sim, &scan.files, &out_dir).unwrap();
+        let extract = save_all(&device, &mut sim, &scan.files, &out_dir).unwrap();
         assert_eq!(extract.recovered_count, 4);
         assert_eq!(
             extract.total_bytes_recovered,
@@ -1514,9 +1029,7 @@ mod tests {
 
         // Place a PNG starting just before the 1 MiB chunk boundary with its IEND footer past 1 MiB.
         let png_offset = 1024 * 1024 - 512;
-        let mut spanning_png = PNG_HEADER.to_vec();
-        spanning_png.extend_from_slice(&[0x44; 1024]);
-        spanning_png.extend_from_slice(PNG_FOOTER);
+        let spanning_png = png_file(1024);
         write_bytes_at_sector(&mut sim, png_offset, &spanning_png);
 
         // Place a truncated JPEG near the end without an EOI footer.
@@ -1541,7 +1054,7 @@ mod tests {
         assert_eq!(scan.files[1].size_bytes, size - trunc_offset);
 
         let out_dir = temp_output_dir("cross_chunk");
-        let extract = extract_carved_files(&device, &mut sim, &scan.files[..1], &out_dir).unwrap();
+        let extract = save_all(&device, &mut sim, &scan.files[..1], &out_dir).unwrap();
         assert_eq!(
             std::fs::read(&extract.saved_paths[0]).unwrap(),
             spanning_png
@@ -1596,6 +1109,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_extraction_uses_new_folder_and_never_overwrites() {
+        let size = 64 * 1024u64;
+        let device = test_device(size, vec![]);
+        let mut sim = SimBlockDevice::new(size, 512, FaultMode::Healthy);
+        write_bytes_at_sector(&mut sim, 512, &[0x5A; 256]);
+        sim.sync_all().unwrap();
+        let item = RecoverableFile {
+            id: "rec-0001".into(),
+            file_type: "jpeg".into(),
+            category: "photo".into(),
+            extension: "jpg".into(),
+            offset_bytes: 512,
+            size_bytes: 256,
+            confidence: "high".into(),
+            ..Default::default()
+        };
+
+        let out_dir = temp_output_dir("no_overwrite");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let existing = out_dir.join("recovered_0000.jpg");
+        std::fs::write(&existing, b"keep me").unwrap();
+
+        let items = std::slice::from_ref(&item);
+        let first = save_all(&device, &mut sim, items, &out_dir).unwrap();
+        std::fs::write(&first.saved_paths[0], b"user edit").unwrap();
+        let second = save_all(&device, &mut sim, items, &out_dir).unwrap();
+
+        assert_ne!(first.output_dir, second.output_dir);
+        for report in [&first, &second] {
+            let run_dir = std::path::Path::new(&report.output_dir);
+            assert_eq!(run_dir.parent().unwrap(), out_dir.as_path());
+            assert!(std::path::Path::new(&report.saved_paths[0]).starts_with(run_dir));
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(&first.saved_paths[0]).unwrap(), b"user edit");
+        assert_eq!(std::fs::read(&second.saved_paths[0]).unwrap(), [0x5A; 256]);
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
     fn refuses_extracting_onto_source_device_mount_point() {
         let size = 64 * 1024u64;
         #[cfg(target_os = "windows")]
@@ -1616,9 +1170,10 @@ mod tests {
             offset_bytes: 512,
             size_bytes: 256,
             confidence: "high".into(),
+            ..Default::default()
         };
 
-        let err = extract_carved_files(&device, &mut sim, &[item], &target_on_src).unwrap_err();
+        let err = save_all(&device, &mut sim, &[item], &target_on_src).unwrap_err();
         assert!(err.contains("located on source device"));
         assert_eq!(sim.read_count, 0);
     }
@@ -1652,6 +1207,7 @@ mod tests {
             offset_bytes: 4096,
             size_bytes: 1024,
             confidence: "high".into(),
+            ..Default::default()
         };
         let file_json = serde_json::to_value(&file).unwrap();
         let file_obj = file_json.as_object().unwrap();
@@ -1680,6 +1236,8 @@ mod tests {
             files: vec![file],
             elapsed_ms: 12,
             cancelled: false,
+            limit_reached: false,
+            unreadable_bytes: 0,
             summary: "ok".into(),
         };
         let scan_json = serde_json::to_value(&scan).unwrap();
@@ -1693,6 +1251,9 @@ mod tests {
             recovered_count: 1,
             total_bytes_recovered: 1024,
             saved_paths: vec!["/tmp/out/recovered_0000.jpg".into()],
+            failed: Vec::new(),
+            unreadable_bytes: 0,
+            cancelled: false,
             summary: "ok".into(),
         };
         let extract_json = serde_json::to_value(&extract).unwrap();
@@ -1709,10 +1270,10 @@ mod tests {
         let device = test_device(size, vec![]);
         let mut sim = SimBlockDevice::new(size, 512, FaultMode::Healthy);
 
-        // GIF89a with 7-byte LSD (non-0x3B dims) + data + 0x3B trailer
         let mut gif = b"GIF89a\x10\x00\x10\x00\x00\x00\x00".to_vec();
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 16, 0, 16, 0, 0, 2, 120]);
         gif.extend_from_slice(&[0x22; 120]);
-        gif.push(0x3B);
+        gif.extend_from_slice(&[0, 0x3B]);
 
         // WEBP (RIFF + size + WEBP)
         let mut webp = Vec::new();
@@ -1735,12 +1296,7 @@ mod tests {
         seven_z[20..28].copy_from_slice(&40u64.to_le_bytes());
 
         // DOCX (ZIP local header with "word/" inside first 512 bytes + EOCD)
-        let mut docx = ZIP_HEADER.to_vec();
-        docx.extend_from_slice(&[0u8; 26]);
-        docx.extend_from_slice(b"word/document.xml");
-        docx.extend_from_slice(&[0x55; 200]);
-        docx.extend_from_slice(ZIP_EOCD);
-        docx.extend_from_slice(&[0u8; 18]);
+        let docx = zip_file(b"word/document.xml", 200);
 
         // MOV (ftypqt  )
         let mut mov = Vec::new();
@@ -1842,5 +1398,80 @@ mod tests {
         .unwrap();
         assert_eq!(audio.files.len(), 1);
         assert_eq!(audio.files[0].file_type, "wav");
+    }
+
+    #[test]
+    fn scan_survives_bad_sectors_and_reports_the_limit() {
+        let size = 4 * 1024 * 1024u64;
+        let device = test_device(size, vec![]);
+        let photo = jpeg_file(3000);
+        let mut disk = salvage::tests::FaultyDisk {
+            data: vec![0; size as usize],
+            bad: std::iter::once(1_310_720..1_312_000).collect(),
+            unplugged: false,
+        };
+        for at in [8192usize, 3 * 1024 * 1024] {
+            disk.data[at..at + photo.len()].copy_from_slice(&photo);
+        }
+        let cancel = AtomicBool::new(false);
+        let all = scan_block_device(&device, &mut disk, &[], 10, &cancel, |_| {}).unwrap();
+        assert_eq!(all.files.len(), 2);
+        assert_eq!(all.files[1].size_bytes, photo.len() as u64);
+        assert_eq!(all.unreadable_bytes, 4096);
+        assert!(!all.limit_reached);
+
+        let first = scan_block_device(&device, &mut disk, &[], 1, &cancel, |_| {}).unwrap();
+        assert!(first.limit_reached);
+    }
+
+    #[test]
+    fn extraction_keeps_names_joins_pieces_and_continues_after_a_bad_item() {
+        let size = 64 * 1024u64;
+        let device = test_device(size, vec![]);
+        let mut sim = SimBlockDevice::new(size, 512, FaultMode::Healthy);
+        write_bytes_at_sector(&mut sim, 4096, &[1; 512]);
+        write_bytes_at_sector(&mut sim, 1024, &[2; 512]);
+        sim.sync_all().unwrap();
+        let extent = |offset, length| FileExtent {
+            offset_bytes: offset,
+            length_bytes: length,
+        };
+        let named = |name: &str, size, extents| RecoverableFile {
+            name: Some(name.into()),
+            folder: Some("../Photos/2026".into()),
+            size_bytes: size,
+            extents,
+            ..Default::default()
+        };
+        let split = vec![
+            extent(Some(4096), 512),
+            extent(None, 100),
+            extent(Some(1024), 512),
+        ];
+        let items = [
+            named("gone.txt", 10, vec![extent(Some(size), 512)]),
+            named("trip.jpg", 1000, split.clone()),
+            named("trip.jpg", 20, split),
+            RecoverableFile {
+                inline_data: Some(b"note".to_vec()),
+                ..named("note.txt", 4, Vec::new())
+            },
+        ];
+        let out = temp_output_dir("named");
+        let report = save_all(&device, &mut sim, &items, &out).unwrap();
+        assert_eq!(report.recovered_count, 3);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].starts_with("gone.txt"));
+        for path in &report.saved_paths {
+            assert!(Path::new(path).starts_with(&report.output_dir));
+            assert!(!path.contains(".."));
+        }
+        let mut expected = vec![1u8; 512];
+        expected.resize(612, 0);
+        expected.resize(1000, 2);
+        assert_eq!(fs::read(&report.saved_paths[0]).unwrap(), expected);
+        assert!(report.saved_paths[1].ends_with("trip (2).jpg"));
+        assert_eq!(fs::read(&report.saved_paths[2]).unwrap(), b"note");
+        let _ = fs::remove_dir_all(&out);
     }
 }

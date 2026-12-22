@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
+import { benchmarkReportModel, type ReportModel } from "../utils/reportExport";
+import { ReportExport } from "./ReportExport";
 
 export interface BenchmarkConfig {
   includeWrites: boolean;
@@ -143,7 +151,7 @@ function getDisabledReason(
     return "Select a target device above to run a speed benchmark.";
   }
   if (includeWrites && !selectedDevice.isSystemDisk && !isTargetArmed) {
-    return "Arm the target device above before starting a destructive Read + Write benchmark.";
+    return "Unlock the disk above before starting a destructive Read + Write benchmark.";
   }
   return null;
 }
@@ -164,8 +172,11 @@ export function BenchmarkPanel({
   const [report, setReport] = useState<BenchmarkReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [exportModel, setExportModel] = useState<ReportModel | null>(null);
+
   const mountedRef = useRef<boolean>(true);
   const activeRunIdRef = useRef<number>(0);
+  const jobIdRef = useRef<string | null>(null);
   const isRunningRef = useRef<boolean>(false);
 
   const isSystemDisk = selectedDevice?.isSystemDisk === true;
@@ -182,8 +193,14 @@ export function BenchmarkPanel({
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+
   useEffect(() => {
-    if (!isRunningRef.current) {
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
+      setExportModel(null);
       setProgress(null);
       setReport(null);
       setError(null);
@@ -192,7 +209,7 @@ export function BenchmarkPanel({
         setIncludeWrites(false);
       }
     }
-  }, [selectedDevice?.id, selectedDevice?.isSystemDisk]);
+  }, [deviceKey, selectedDevice?.isSystemDisk]);
 
   const canStart =
     Boolean(selectedDevice) &&
@@ -213,11 +230,15 @@ export function BenchmarkPanel({
     }
 
     const runId = ++activeRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    jobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsRunning(true);
     setIsCancelling(false);
     setError(null);
     setReport(null);
+    setExportModel(null);
+    const run = { device: selectedDevice, startedAt: new Date() };
     setProgress({
       phase: "seq1mRead",
       percent: 0,
@@ -241,6 +262,7 @@ export function BenchmarkPanel({
 
     try {
       const result = await invoke<BenchmarkReport>("start_speed_benchmark", {
+        jobId,
         device: selectedDevice,
         config,
         onEvent: channel,
@@ -249,19 +271,22 @@ export function BenchmarkPanel({
         return;
       }
       setReport(result);
+      setExportModel(benchmarkReportModel(run, config, result, null));
     } catch (err) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return;
       }
-      setError(
-        formatErrorMessage(
-          err,
-          "Benchmark failed. Check device permissions and elevation status.",
-        ),
+      const message = formatErrorMessage(
+        err,
+        "Benchmark failed. Check device permissions and elevation status.",
       );
+      setError(message);
+      setExportModel(benchmarkReportModel(run, config, null, message));
     } finally {
       if (activeRunIdRef.current === runId) {
         isRunningRef.current = false;
+        jobIdRef.current = null;
+        setError(clearCancelNotice);
         if (mountedRef.current) {
           setIsRunning(false);
           setIsCancelling(false);
@@ -274,16 +299,22 @@ export function BenchmarkPanel({
     if (!isRunning || isCancelling) {
       return;
     }
+    const jobId = jobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancelling(true);
+    setError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_benchmark_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancelling(false);
-        setError(
-          formatErrorMessage(err, "Unable to cancel benchmark operation."),
-        );
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && jobIdRef.current === jobId) {
+      setIsCancelling(false);
+      setError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
@@ -305,7 +336,7 @@ export function BenchmarkPanel({
     <section className="panel" aria-label="Read / Write Speed Benchmark">
       <div className="panel-header">
         <div className="panel-title-group">
-          <h3>Benchmark Configuration &amp; Execution</h3>
+          <h3>Speed test settings</h3>
           {displayPhase && (
             <span
               className={`badge phase-badge ${PHASE_BADGE_CLASSES[displayPhase]}`}
@@ -316,26 +347,6 @@ export function BenchmarkPanel({
           )}
         </div>
 
-        <div className="verify-actions">
-          {isRunning && (
-            <button
-              type="button"
-              className="btn-danger"
-              onClick={() => void handleCancel()}
-              disabled={isCancelling}
-            >
-              {isCancelling ? "Cancelling..." : "Cancel"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => void handleStart()}
-            disabled={!canStart}
-          >
-            {isRunning ? "Running..." : "Start Benchmark"}
-          </button>
-        </div>
       </div>
 
       <fieldset className="mode-selector" disabled={isRunning}>
@@ -355,7 +366,7 @@ export function BenchmarkPanel({
             <strong>Read-Only (Safe)</strong>
             <span className="muted">
               Runs Sequential 1 MiB and Random 4K reads only. Safe on any
-              selected drive, including system disks and disarmed targets.
+              selected drive, including system disks and locked disks.
             </span>
           </div>
         </label>
@@ -456,11 +467,33 @@ export function BenchmarkPanel({
         </div>
       </div>
 
-      {disabledReason && (
-        <p className="muted verify-hint" role="status">
-          {disabledReason}
-        </p>
-      )}
+      <div className="action-bar">
+        {isRunning && (
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void handleCancel()}
+            disabled={isCancelling}
+          >
+            {isCancelling ? "Cancelling..." : "Cancel"}
+          </button>
+        )}
+        <button
+          type="button"
+          className={effectiveIncludeWrites ? "btn-danger" : "btn-primary"}
+          onClick={() => void handleStart()}
+          disabled={!canStart}
+        >
+          {isRunning ? "Running..." : "Start Benchmark"}
+        </button>
+        {disabledReason && (
+          <p className="muted verify-hint" role="status">
+            {disabledReason}
+          </p>
+        )}
+      </div>
+
+      {exportModel && !isRunning && <ReportExport model={exportModel} />}
 
       {error && (
         <div className="banner banner-error" role="alert">
@@ -482,9 +515,7 @@ export function BenchmarkPanel({
                   ? `${PHASE_LABELS[displayPhase]} progress`
                   : "Progress"}
               </span>
-              <span className="progress-percent">
-                {displayPercent.toFixed(1)}%
-              </span>
+              <ProgressPercent value={displayPercent} running={isRunning} />
             </div>
             <div
               className="progress-track"
