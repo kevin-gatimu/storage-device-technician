@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { PlatformCapabilities, StorageDevice } from "../App";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
 import { formatErrorMessage } from "../utils/format";
 
 export type FilesystemType =
@@ -128,7 +129,7 @@ function getDisabledReason(
     return "Blocked: formatting erases all data and cannot run on a system disk.";
   }
   if (!isTargetArmed) {
-    return "Arm the target device above before formatting.";
+    return "Unlock the disk above before formatting.";
   }
   if (!isFsSupported) {
     return "Selected filesystem is not supported on this host.";
@@ -176,13 +177,22 @@ export function FormatPanel({
     onRunningChange?.(isRunning);
   }, [isRunning, onRunningChange]);
 
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+
   useEffect(() => {
-    if (!isRunningRef.current) {
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
       setResult(null);
       setError(null);
-      setConfirmFormat(false);
     }
-  }, [selectedDevice?.id]);
+  }, [deviceKey]);
+
+  // Confirmation never carries over to another disk, even while a job runs.
+  useEffect(() => {
+    setConfirmFormat(false);
+  }, [deviceKey]);
 
   useEffect(() => {
     if (!isTargetArmed) {
@@ -299,20 +309,12 @@ export function FormatPanel({
     <section className="panel" aria-label="Format Device">
       <div className="panel-header">
         <div className="panel-title-group">
-          <h3>Format Configuration &amp; Execution</h3>
+          <h3>Format settings</h3>
           <span className="badge badge-neutral">
             {selectedFsMeta.label} · {partitionScheme.toUpperCase()}
           </span>
         </div>
 
-        <button
-          type="button"
-          className="btn-danger"
-          disabled={!canFormat}
-          onClick={() => void handleFormat()}
-        >
-          {isRunning ? "Formatting..." : "Format Device"}
-        </button>
       </div>
 
       <div className="form-section">
@@ -522,11 +524,21 @@ export function FormatPanel({
         </label>
       </div>
 
-      {disabledReason && (
-        <p className="muted verify-hint" role="status">
-          {disabledReason}
-        </p>
-      )}
+      <div className="action-bar">
+        <button
+          type="button"
+          className="btn-danger"
+          disabled={!canFormat}
+          onClick={() => void handleFormat()}
+        >
+          {isRunning ? "Formatting..." : "Format Device"}
+        </button>
+        {disabledReason && (
+          <p className="muted verify-hint" role="status">
+            {disabledReason}
+          </p>
+        )}
+      </div>
 
       {error && (
         <div className="banner banner-error" role="alert">

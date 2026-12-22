@@ -6,6 +6,7 @@
 //!
 //! Run in an **Administrator** terminal:
 //! ```powershell
+//! $env:SDT_TEST_USB = "SanDisk"  # part of the test drive's name; everything on it is erased
 //! cargo test --manifest-path src-tauri/Cargo.toml --test usb_hardware_regression -- --ignored --nocapture
 //! ```
 
@@ -35,10 +36,30 @@ fn find_safe_removable_usb() -> StorageDevice {
         "Expected at least one system disk to be detected and protected"
     );
 
-    devices
+    // The drive must be named explicitly, so the suite never erases whichever USB disk is found first.
+    let wanted = std::env::var("SDT_TEST_USB")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    assert!(
+        !wanted.is_empty(),
+        "Set SDT_TEST_USB to part of the test drive's name, e.g. SDT_TEST_USB=SanDisk"
+    );
+    let mut matches: Vec<StorageDevice> = devices
         .into_iter()
-        .find(|d| !d.is_system_disk && d.removable && d.bus_type.eq_ignore_ascii_case("USB"))
-        .expect("No removable non-system USB drive found — plug in a spare USB flash drive")
+        .filter(|d| {
+            !d.is_system_disk
+                && d.removable
+                && d.bus_type.eq_ignore_ascii_case("USB")
+                && d.name.to_lowercase().contains(&wanted)
+        })
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "Expected exactly one removable USB drive matching SDT_TEST_USB='{wanted}'"
+    );
+    matches.remove(0)
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {

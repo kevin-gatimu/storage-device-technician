@@ -29,6 +29,14 @@ struct JobManagerInner {
     active_jobs: Vec<ActiveJob>,
 }
 
+impl JobManagerInner {
+    fn has_job(&self, job_id: &str) -> bool {
+        self.active_jobs
+            .iter()
+            .any(|job| job.summary.job_id == job_id)
+    }
+}
+
 /// Thread-safe registry tracking active storage jobs and enforcing per-device exclusive locks.
 #[derive(Debug, Clone, Default)]
 pub struct JobManager {
@@ -40,7 +48,7 @@ impl JobManager {
         Self::default()
     }
 
-    /// Registers a new job and returns an RAII [`JobLease`] that releases the job on drop.
+    /// Registers a job under a server-generated id that no active job uses.
     ///
     /// Exclusive jobs reject when another active exclusive job already targets the same `device_id`.
     pub fn start_job(
@@ -52,7 +60,64 @@ impl JobManager {
         exclusive: bool,
     ) -> Result<JobLease, String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let job_id = loop {
+            inner.next_id += 1;
+            let candidate = format!("job-{}-{}", tool_id, inner.next_id);
+            if !inner.has_job(&candidate) {
+                break candidate;
+            }
+        };
+        self.register(
+            &mut inner,
+            job_id,
+            tool_id,
+            device_id,
+            device_name,
+            label,
+            exclusive,
+        )
+    }
 
+    /// Registers a job under a caller-chosen id so the caller can cancel exactly that job.
+    /// Rejects empty ids and ids already used by an active job.
+    pub fn start_job_with_id(
+        &self,
+        job_id: &str,
+        tool_id: &str,
+        device_id: &str,
+        device_name: &str,
+        label: &str,
+        exclusive: bool,
+    ) -> Result<JobLease, String> {
+        if job_id.trim().is_empty() {
+            return Err("Job id cannot be empty".to_string());
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.has_job(job_id) {
+            return Err(format!("Job id '{job_id}' is already in use"));
+        }
+        self.register(
+            &mut inner,
+            job_id.to_string(),
+            tool_id,
+            device_id,
+            device_name,
+            label,
+            exclusive,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &self,
+        inner: &mut JobManagerInner,
+        job_id: String,
+        tool_id: &str,
+        device_id: &str,
+        device_name: &str,
+        label: &str,
+        exclusive: bool,
+    ) -> Result<JobLease, String> {
         if exclusive
             && let Some(existing) = inner
                 .active_jobs
@@ -65,8 +130,6 @@ impl JobManager {
             ));
         }
 
-        inner.next_id += 1;
-        let job_id = format!("job-{}-{}", tool_id, inner.next_id);
         let cancel = Arc::new(AtomicBool::new(false));
 
         inner.active_jobs.push(ActiveJob {
@@ -110,21 +173,6 @@ impl JobManager {
             return true;
         }
         false
-    }
-
-    /// Signals cancellation for all active jobs matching `tool_id`.
-    pub fn cancel_tool_jobs(&self, tool_id: &str) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut matched = false;
-        for job in inner
-            .active_jobs
-            .iter()
-            .filter(|job| job.summary.tool_id == tool_id)
-        {
-            job.cancel.store(true, Ordering::SeqCst);
-            matched = true;
-        }
-        matched
     }
 }
 
@@ -257,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_job_and_cancel_tool_jobs_update_exact_tokens() {
+    fn cancel_job_updates_only_the_exact_token() {
         let manager = JobManager::new();
         let verify_lease = manager
             .start_job(
@@ -299,10 +347,39 @@ mod tests {
 
         assert!(!manager.cancel_job("non-existent-job"));
 
-        assert!(manager.cancel_tool_jobs("backup"));
+        // Two jobs of the same tool: cancelling one leaves the other running.
+        assert!(manager.cancel_job(backup_lease_a.job_id()));
         assert!(backup_token_a.load(Ordering::SeqCst));
-        assert!(backup_token_b.load(Ordering::SeqCst));
-        assert!(!manager.cancel_tool_jobs("wipe"));
+        assert!(!backup_token_b.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn client_job_ids_cancel_precisely_and_reject_empty_or_duplicate() {
+        let manager = JobManager::new();
+        let start = |id: &str, device: &str| {
+            manager.start_job_with_id(id, "backup", device, "Disk", "Disk Backup", false)
+        };
+        assert!(start("", "a").is_err());
+        assert!(start("   ", "a").is_err());
+
+        let first = start("job-backup-1", "a").unwrap();
+        assert!(start("job-backup-1", "b").is_err());
+        let second = start("uuid-2", "b").unwrap();
+
+        // Server-generated ids skip ids already claimed by a client.
+        let server = manager
+            .start_job("backup", "c", "Disk", "Disk Backup", false)
+            .unwrap();
+        assert_ne!(server.job_id(), first.job_id());
+
+        assert!(manager.cancel_job("uuid-2"));
+        assert!(second.cancel_token().load(Ordering::SeqCst));
+        assert!(!first.cancel_token().load(Ordering::SeqCst));
+        assert!(!server.cancel_token().load(Ordering::SeqCst));
+
+        drop(second);
+        assert!(!manager.cancel_job("uuid-2"));
+        assert!(start("uuid-2", "b").is_ok());
     }
 
     #[test]

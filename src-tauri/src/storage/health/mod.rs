@@ -1,6 +1,6 @@
 //! Drive S.M.A.R.T. health inspection and USB controller metadata discovery.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +61,8 @@ pub struct DeviceHealthReport {
     pub firmware_version: Option<String>,
     pub serial_number: Option<String>,
     pub smart_supported: bool,
+    /// `false` only when `smartctl` could not be started, so its data is missing.
+    pub smartctl_available: bool,
     pub attributes: Vec<SmartAttribute>,
     pub usb_info: Option<UsbControllerInfo>,
     pub summary: String,
@@ -421,6 +423,7 @@ pub(crate) fn parse_smartctl_json(
         firmware_version,
         serial_number,
         smart_supported,
+        smartctl_available: true,
         attributes,
         usb_info: None,
         summary,
@@ -673,6 +676,7 @@ pub(crate) fn parse_windows_health_json(
         firmware_version,
         serial_number,
         smart_supported,
+        smartctl_available: false,
         attributes,
         usb_info,
         summary,
@@ -696,23 +700,60 @@ fn validate_device_id_for_os(device: &StorageDevice) -> Result<String, String> {
     }
 }
 
-fn try_smartctl(device_id: &str) -> Option<DeviceHealthReport> {
-    let mut cmd = Command::new("smartctl");
-    cmd.args(["-a", "-j", device_id]);
+/// Outcome of asking `smartctl` about a device.
+struct SmartctlProbe {
+    /// Whether `smartctl` could be started at all.
+    available: bool,
+    /// Its report, when the output held usable S.M.A.R.T. data.
+    report: Option<DeviceHealthReport>,
+}
+
+fn try_smartctl(program: &str, device_id: &str) -> SmartctlProbe {
+    let mut cmd = Command::new(program);
+    cmd.args(["-a", "-j", device_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd.output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let report = parse_smartctl_json(device_id, &stdout).ok()?;
-    if report.smart_supported {
-        Some(report)
-    } else {
-        None
+    let Ok(child) = cmd.spawn() else {
+        return SmartctlProbe {
+            available: false,
+            report: None,
+        };
+    };
+    let report = child
+        .wait_with_output()
+        .ok()
+        .and_then(|output| usable_smartctl_report(device_id, &output.stdout));
+    SmartctlProbe {
+        available: true,
+        report,
     }
+}
+
+fn usable_smartctl_report(device_id: &str, stdout: &[u8]) -> Option<DeviceHealthReport> {
+    let report = parse_smartctl_json(device_id, &String::from_utf8_lossy(stdout)).ok()?;
+    report.smart_supported.then_some(report)
+}
+
+/// Prefers the `smartctl` report, filling its gaps from the OS-native one.
+fn merge_reports(probe: SmartctlProbe, native: DeviceHealthReport) -> DeviceHealthReport {
+    let mut report = match probe.report {
+        Some(mut report) => {
+            report.usb_info = report.usb_info.or(native.usb_info);
+            report.serial_number = report.serial_number.or(native.serial_number);
+            report.firmware_version = report.firmware_version.or(native.firmware_version);
+            report
+        }
+        None => native,
+    };
+    report.smartctl_available = probe.available;
+    report
 }
 
 #[cfg(target_os = "windows")]
@@ -841,6 +882,7 @@ fn inspect_linux_native(device: &StorageDevice) -> Result<DeviceHealthReport, St
         firmware_version,
         serial_number,
         smart_supported: false,
+        smartctl_available: false,
         attributes: Vec::new(),
         usb_info,
         summary: format_health_summary(
@@ -922,6 +964,7 @@ fn inspect_macos_native(device: &StorageDevice) -> Result<DeviceHealthReport, St
         firmware_version: None,
         serial_number: None,
         smart_supported,
+        smartctl_available: false,
         attributes,
         usb_info,
         summary: format_health_summary(
@@ -961,6 +1004,7 @@ fn unknown_health_report(device: &StorageDevice, source: &str) -> DeviceHealthRe
         firmware_version: None,
         serial_number: None,
         smart_supported: false,
+        smartctl_available: false,
         attributes: Vec::new(),
         usb_info,
         summary: format_health_summary(
@@ -981,7 +1025,7 @@ fn unknown_health_report(device: &StorageDevice, source: &str) -> DeviceHealthRe
 pub fn inspect_device_health(device: &StorageDevice) -> Result<DeviceHealthReport, String> {
     let validated_id = validate_device_id_for_os(device)?;
 
-    let smartctl_report = try_smartctl(&validated_id);
+    let probe = try_smartctl("smartctl", &validated_id);
 
     #[cfg(target_os = "windows")]
     let native_report = inspect_windows_native(device)?;
@@ -992,20 +1036,7 @@ pub fn inspect_device_health(device: &StorageDevice) -> Result<DeviceHealthRepor
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let native_report = unknown_health_report(device, "unsupported-os");
 
-    if let Some(mut report) = smartctl_report {
-        if report.usb_info.is_none() {
-            report.usb_info = native_report.usb_info;
-        }
-        if report.serial_number.is_none() {
-            report.serial_number = native_report.serial_number;
-        }
-        if report.firmware_version.is_none() {
-            report.firmware_version = native_report.firmware_version;
-        }
-        return Ok(report);
-    }
-
-    Ok(native_report)
+    Ok(merge_reports(probe, native_report))
 }
 
 #[cfg(test)]
@@ -1216,6 +1247,7 @@ mod tests {
             firmware_version: Some("1.0".into()),
             serial_number: Some("ABC123".into()),
             smart_supported: true,
+            smartctl_available: true,
             attributes: vec![SmartAttribute {
                 name: "Temperature".into(),
                 value: "36 C".into(),
@@ -1243,6 +1275,7 @@ mod tests {
         assert!(obj.contains_key("firmwareVersion"));
         assert!(obj.contains_key("serialNumber"));
         assert!(obj.contains_key("smartSupported"));
+        assert_eq!(obj["smartctlAvailable"], true);
         assert!(obj.contains_key("usbInfo"));
 
         let usb_obj = obj["usbInfo"].as_object().unwrap();
@@ -1250,5 +1283,48 @@ mod tests {
         assert!(usb_obj.contains_key("productId"));
         assert!(usb_obj.contains_key("usbSpeed"));
         assert!(usb_obj.contains_key("serialNumber"));
+    }
+
+    #[test]
+    fn smartctl_that_cannot_start_is_unavailable() {
+        let probe = try_smartctl("sdt-no-such-smartctl-binary", "/dev/sda");
+        assert!(!probe.available);
+        assert!(probe.report.is_none());
+    }
+
+    #[test]
+    fn unusable_smartctl_output_yields_no_report() {
+        for stdout in [&b""[..], b"not json", b"{}"] {
+            assert!(usable_smartctl_report("/dev/sda", stdout).is_none());
+        }
+        let usable = br#"{"smart_status":{"passed":true}}"#;
+        assert!(usable_smartctl_report("/dev/sda", usable).is_some());
+    }
+
+    #[test]
+    fn merged_report_carries_smartctl_availability_on_every_path() {
+        let native = || parse_windows_health_json("disk", r#"{"SerialNumber":"N1"}"#).unwrap();
+        for available in [false, true] {
+            let merged = merge_reports(
+                SmartctlProbe {
+                    available,
+                    report: None,
+                },
+                native(),
+            );
+            assert_eq!(merged.smartctl_available, available);
+            assert_eq!(merged.source, "windows-storage");
+        }
+
+        let merged = merge_reports(
+            SmartctlProbe {
+                available: true,
+                report: usable_smartctl_report("disk", br#"{"smart_status":{"passed":true}}"#),
+            },
+            native(),
+        );
+        assert!(merged.smartctl_available);
+        assert_eq!(merged.source, "smartctl");
+        assert_eq!(merged.serial_number.as_deref(), Some("N1"));
     }
 }

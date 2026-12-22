@@ -1,6 +1,6 @@
 [package]
 name = "storage-device-technician"
-version = "0.1.4"
+version = "0.1.5"
 description = "Cross-platform storage diagnostics, fake-capacity verification, formatting, partitioning, imaging, and recovery"
 authors = ["Kevin Gatimu"]
 edition = "2024"
@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
+tauri-plugin-dialog = "2"
 
 # Optimized for smallest binary size and fast startup.
 [profile.release]

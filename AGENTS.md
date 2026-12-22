@@ -20,6 +20,9 @@ Never commit `node_modules/`, `dist/`, `src-tauri/target/`, or raw disk images
 - **System disk protection:** Never permit destructive operations (write-verify,
   format, partition, wipe, restore) on a disk with `is_system_disk == true`.
   Always guard through `storage::assert_destructive_allowed`.
+  **Only exception:** resizing an existing partition (`resize_partition`) is
+  allowed on the system disk so users can extend or shrink `C:`. It must still
+  pass `validate_resize_request` and OS-reported size limits.
 - **Direct unbuffered I/O:** Capacity verification and speed benchmarks must
   bypass OS page cache (`FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on
   Linux, `F_NOCACHE` on macOS) and respect `logical_sector_size` alignment.

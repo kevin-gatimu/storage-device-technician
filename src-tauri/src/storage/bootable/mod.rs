@@ -1432,6 +1432,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: vec!["E:\\".into()],
+            stable_id: None,
         }
     }
 
@@ -1445,6 +1446,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         }
     }
 
@@ -1623,6 +1625,7 @@ mod tests {
             removable: false,
             is_system_disk: false,
             mount_points: vec!["F:\\".into()],
+            stable_id: None,
         };
         let wtg_esd = BootableWindowsRequest {
             mode: BootableMode::WindowsToGo,
@@ -1646,6 +1649,7 @@ mod tests {
             removable: false,
             is_system_disk: false,
             mount_points: vec![],
+            stable_id: None,
         };
         let installer_req = BootableWindowsRequest {
             mode: BootableMode::WindowsInstaller,

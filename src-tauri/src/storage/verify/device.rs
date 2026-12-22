@@ -316,6 +316,40 @@ fn discover_windows_disk_volume_paths(device: &StorageDevice) -> Vec<String> {
     paths
 }
 
+/// Locks, flushes, and ejects every lettered volume. Nothing is changed if one is in use.
+#[cfg(target_os = "windows")]
+pub(crate) fn eject_windows_volumes(device: &StorageDevice) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+    let mut handles = Vec::new();
+    for mount in &device.mount_points {
+        let Some(path) = normalize_windows_volume_device_path(mount) else {
+            continue;
+        };
+        let handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&path)
+            .map_err(|err| format!("Could not open {mount}: {err}"))?;
+        send_windows_ioctl(&handle, FSCTL_LOCK_VOLUME).map_err(|_| {
+            format!("{mount} is in use. Close any files or windows open on it, then try again.")
+        })?;
+        handles.push((mount, handle));
+    }
+    for (mount, handle) in &handles {
+        send_windows_ioctl(handle, FSCTL_DISMOUNT_VOLUME)
+            .map_err(|err| format!("Could not release {mount}: {err}"))?;
+        // Some drives don't support this, but once dismounted they are safe to unplug anyway.
+        let _ = send_windows_ioctl(handle, IOCTL_STORAGE_EJECT_MEDIA);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn lock_and_dismount_windows_volumes(device: &StorageDevice) -> Result<Vec<std::fs::File>, String> {
     use std::fs::OpenOptions;
@@ -767,6 +801,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         };
         let err = OsBlockDevice::open(&sys_disk).err().unwrap();
         assert!(err.contains("Refusing destructive operation"));
@@ -783,6 +818,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         };
 
         // Read-only open must not fail with the destructive-operation guard even on a system disk.

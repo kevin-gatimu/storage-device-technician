@@ -6,6 +6,7 @@ const MOCK_DEVICES = [
     id: "\\\\.\\PhysicalDrive0",
     name: "SAMSUNG MZAL81T0HFLB-00BL2",
     busType: "NVMe",
+    stableId: "MOCK-NVME-0001",
     reportedBytes: 1_024_209_543_168,
     logicalSectorSize: 512,
     removable: false,
@@ -16,6 +17,7 @@ const MOCK_DEVICES = [
     id: "\\\\.\\PhysicalDrive1",
     name: "SanDisk Ultra USB 3.0",
     busType: "USB",
+    stableId: "MOCK-USB-0001",
     reportedBytes: 64_023_257_088,
     logicalSectorSize: 512,
     removable: true,
@@ -30,6 +32,7 @@ const TINY_PNG_BASE64 =
 
 type TauriChannelLike = { id?: number; onmessage?: (msg: unknown) => void };
 const channels = new Map<number, (msg: unknown) => void>();
+const channelIndexes = new Map<number, number>();
 let nextCallbackId = 1;
 
 export function installDevMockTauri(): void {
@@ -38,7 +41,9 @@ export function installDevMockTauri(): void {
     return;
   }
 
+  win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   win.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
     transformCallback(cb: (msg: unknown) => void) {
       const id = nextCallbackId++;
       channels.set(id, cb);
@@ -50,12 +55,19 @@ export function installDevMockTauri(): void {
     async invoke(cmd: string, args: Record<string, unknown> = {}) {
       const emitChannel = (key: string, payload: unknown) => {
         const ch = args[key] as TauriChannelLike | string | undefined;
-        if (typeof ch === "string" && ch.startsWith("__CHANNEL__:")) {
-          const id = Number(ch.slice("__CHANNEL__:".length));
-          channels.get(id)?.(payload);
-        } else if (ch && typeof ch === "object" && typeof ch.id === "number") {
-          channels.get(ch.id)?.(payload);
+        const id =
+          typeof ch === "string" && ch.startsWith("__CHANNEL__:")
+            ? Number(ch.slice("__CHANNEL__:".length))
+            : typeof ch === "object"
+              ? ch.id
+              : undefined;
+        if (id === undefined) {
+          return;
         }
+        // Tauri channels expect an ordered envelope and ignore bare payloads.
+        const index = channelIndexes.get(id) ?? 0;
+        channelIndexes.set(id, index + 1);
+        channels.get(id)?.({ index, message: payload });
       };
 
       switch (cmd) {
@@ -67,12 +79,28 @@ export function installDevMockTauri(): void {
             arch: "x86_64",
             rawIoBackend: "Win32 CreateFileW / DeviceIoControl (Mock Mode)",
             requiresElevationForRawWrite: true,
+            elevated: true,
             wsl2Available: true,
             supportedFilesystems: ["fat32", "exfat", "ntfs", "ext4", "btrfs", "xfs"],
             features: ["fake-capacity-verify", "bootable-windows-disk"],
           };
         case "list_storage_devices":
           return MOCK_DEVICES;
+        case "get_device_change_token":
+          return "mock-devices-1";
+        case "save_report":
+          return null;
+        case "plugin:dialog|open": {
+          const options = args.options as { directory?: boolean };
+          return options.directory
+            ? "D:\\mock\\folder"
+            : "D:\\mock\\selected-file.iso";
+        }
+        case "plugin:dialog|save": {
+          const options = args.options as { defaultPath?: string };
+          const name = options.defaultPath ?? "output.bin";
+          return /[\\/]/.test(name) ? name : `D:\\mock\\${name}`;
+        }
         case "inspect_partition_table": {
           const dev = args.device as { id?: string; reportedBytes?: number } | undefined;
           const total = dev?.reportedBytes ?? 64_023_257_088;
@@ -124,6 +152,7 @@ export function installDevMockTauri(): void {
             firmwareVersion: "1.00",
             serialNumber: "SD123456",
             smartSupported: true,
+            smartctlAvailable: false,
             attributes: [
               { name: "Temperature", value: "34 °C", status: "healthy" },
               { name: "Media Wear", value: "8%", status: "healthy" },
@@ -190,7 +219,22 @@ export function installDevMockTauri(): void {
                 sizeBytes: 24_576,
                 confidence: "high",
               },
+              ...(args.byName
+                ? Array.from({ length: 450 }, (_, i) => ({
+                    id: `deleted-${i}`,
+                    fileType: "docx",
+                    extension: "docx",
+                    category: "document",
+                    offsetBytes: 2_097_152 + i * 65_536,
+                    sizeBytes: 48_000 + i,
+                    confidence: ["high", "medium", "low"][i % 3],
+                    name: `Report ${i + 1}.docx`,
+                    folder: "Documents\\Work",
+                  }))
+                : []),
             ],
+            limitReached: false,
+            unreadableBytes: 0,
             elapsedMs: 420,
             cancelled: false,
             summary: "Found 1 recoverable file.",
@@ -205,6 +249,22 @@ export function installDevMockTauri(): void {
             hexDump: "89 50 4E 47 0D 0A 1A 0A 00 00 00 0D 49 48 44 52",
             truncated: false,
           };
+        case "cancel_job":
+          // Mock jobs finish immediately, so there is never one left to cancel.
+          return false;
+        case "recover_carved_files": {
+          const outputDir = `${String(args.outputDir)}\\recovered-mock`;
+          return {
+            outputDir,
+            recoveredCount: 1,
+            totalBytesRecovered: 24_576,
+            savedPaths: [`${outputDir}\\carved-0001.png`],
+            failed: [],
+            unreadableBytes: 0,
+            cancelled: false,
+            summary: "Recovered 1 file.",
+          };
+        }
         default:
           return {
             success: true,

@@ -7,7 +7,8 @@ and `code-reviewer` enforce this list.
 
 - Any destructive disk operation (write-verify, format, partition, wipe, image
   restore) that can execute without passing `storage::assert_destructive_allowed`
-  and rejecting `is_system_disk == true`
+  and rejecting `is_system_disk == true` (sole exception: `resize_partition`,
+  see `AGENTS.md`)
 - Deleted-file recovery that allows writing recovered output onto the same
   physical device or mount point being scanned
 - Reversible soft-clean that clears MBR/GPT/boot metadata before verifying the

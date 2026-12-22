@@ -3,11 +3,17 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { StorageDevice } from "../App";
 import type { ImageProgressEvent } from "./BackupPanel";
 import type { OperationResult, PartitionScheme } from "./FormatPanel";
+import { deviceIdentityKey } from "../utils/deviceIdentity";
+import {
+  CANCEL_NOT_ACCEPTED_MESSAGE,
+  clearCancelNotice,
+} from "../utils/jobs";
 import {
   formatBytes,
   formatDuration,
   formatErrorMessage,
 } from "../utils/format";
+import { ProgressPercent } from "./ProgressPercent";
 
 export type PartitionSchemeInfo = "gpt" | "mbr" | "raw";
 export type PartitionFilesystem = "ntfs" | "exfat" | "fat32" | "ext4";
@@ -140,18 +146,23 @@ const CONVERT_ACTIONS: readonly {
   title: string;
   description: string;
   needsDriveLetter: boolean;
+  erasesDisk?: boolean;
 }[] = [
   {
     id: "toGpt",
-    title: "Convert MBR -> GPT",
-    description: "Upgrade partition table to GPT without wiping data.",
+    title: "Erase and initialize as GPT",
+    description:
+      "All partitions and data on this disk are lost. Leaves an empty GPT partition table.",
     needsDriveLetter: false,
+    erasesDisk: true,
   },
   {
     id: "toMbr",
-    title: "Convert GPT -> MBR",
-    description: "Convert GPT disk layout back to legacy MBR (<=2 TiB).",
+    title: "Erase and initialize as MBR",
+    description:
+      "All partitions and data on this disk are lost. Leaves an empty legacy MBR partition table (<=2 TiB).",
     needsDriveLetter: false,
+    erasesDisk: true,
   },
   {
     id: "rebuildMbr",
@@ -219,12 +230,16 @@ function clampNumber(value: number, min: number, max: number): number {
 }
 
 function unitBytes(unit: SizeUnit): number {
-  return unit === "GB" ? GIB_BYTES : MIB_BYTES;
+  // Decimal, to match the sizes formatBytes shows beside these fields.
+  return unit === "GB" ? 1_000_000_000 : 1_000_000;
 }
 
 function formatUnitValue(bytes: number, unit: SizeUnit): string {
   const val = bytes / unitBytes(unit);
-  return unit === "GB" ? val.toFixed(2) : Math.round(val).toString();
+  // Rounded down so a prefilled maximum never exceeds the space available.
+  return unit === "GB"
+    ? (Math.floor(val * 100) / 100).toFixed(2)
+    : Math.floor(val).toString();
 }
 
 function buildMapSegments(info: PartitionTableInfo): MapSegment[] {
@@ -357,7 +372,7 @@ function getArmedDestructiveReason(
     return `Blocked: ${actionLabel} is destructive and cannot run on a system disk.`;
   }
   if (!isTargetArmed) {
-    return `Arm the target device above before attempting to ${actionLabel}.`;
+    return `Unlock the disk above to ${actionLabel}.`;
   }
   if (!confirmed) {
     return confirmPrompt;
@@ -442,7 +457,7 @@ export function PartitionPanel({
     useState<boolean>(false);
 
   // Tab 5: Clone Disk / Migrate OS
-  const [cloneTargetId, setCloneTargetId] = useState<string>("");
+  const [cloneTargetKey, setCloneTargetKey] = useState<string>("");
   const [confirmClone, setConfirmClone] = useState<boolean>(false);
   const [isCloning, setIsCloning] = useState<boolean>(false);
   const [isCancellingClone, setIsCancellingClone] = useState<boolean>(false);
@@ -456,12 +471,14 @@ export function PartitionPanel({
   const mountedRef = useRef<boolean>(true);
   const inspectSeqRef = useRef<number>(0);
   const opRunIdRef = useRef<number>(0);
+  const cloneJobIdRef = useRef<string | null>(null);
   const isRunningRef = useRef<boolean>(false);
-  const selectedDeviceIdRef = useRef<string | null>(
-    selectedDevice?.id ?? null,
-  );
+  const deviceKey = selectedDevice
+    ? deviceIdentityKey(selectedDevice)
+    : null;
+  const selectedDeviceKeyRef = useRef<string | null>(deviceKey);
 
-  selectedDeviceIdRef.current = selectedDevice?.id ?? null;
+  selectedDeviceKeyRef.current = deviceKey;
   const anyRunning = isBusy || isCloning;
 
   useEffect(() => {
@@ -482,6 +499,7 @@ export function PartitionPanel({
       setConfirmDelete(false);
       setConfirmMerge(false);
       setConfirmQuickPartition(false);
+      setConfirmConvert(false);
     }
   }, [isTargetArmed]);
 
@@ -497,7 +515,7 @@ export function PartitionPanel({
       if (
         !mountedRef.current ||
         inspectSeqRef.current !== seq ||
-        selectedDeviceIdRef.current !== device.id
+        selectedDeviceKeyRef.current !== deviceIdentityKey(device)
       ) {
         return;
       }
@@ -510,7 +528,7 @@ export function PartitionPanel({
       if (
         !mountedRef.current ||
         inspectSeqRef.current !== seq ||
-        selectedDeviceIdRef.current !== device.id
+        selectedDeviceKeyRef.current !== deviceIdentityKey(device)
       ) {
         return;
       }
@@ -526,22 +544,28 @@ export function PartitionPanel({
   }, []);
 
   useEffect(() => {
-    if (!isRunningRef.current) {
-      setTableInfo(null);
-      setInspectError(null);
-      setSelectedPartitionIndex(null);
+    // Table data and confirmations belong to one disk, so they are dropped even
+    // while a job is running; job progress and results are kept until it ends.
+    setTableInfo(null);
+    setInspectError(null);
+    setSelectedPartitionIndex(null);
+    setConvertDriveLetter("");
+    setBitlockerDriveLetter("");
+    setConfirmInit(false);
+    setConfirmDelete(false);
+    setConfirmMerge(false);
+    setConfirmQuickPartition(false);
+    setConfirmConvert(false);
+    setConfirmDisableBitlocker(false);
+    setConfirmClone(false);
+
+    // Results survive the disk being unplugged; picking another one clears them.
+    if (!isRunningRef.current && deviceKey !== null) {
       setOpError(null);
       setOpResult(null);
-      setConfirmInit(false);
-      setConfirmDelete(false);
-      setConfirmMerge(false);
-      setConfirmQuickPartition(false);
-      setConfirmConvert(false);
-      setConfirmDisableBitlocker(false);
-      setConfirmClone(false);
       setCloneProgress(null);
       setCloneReport(null);
-      setCloneTargetId("");
+      setCloneTargetKey("");
     }
 
     if (selectedDevice) {
@@ -550,7 +574,7 @@ export function PartitionPanel({
       inspectSeqRef.current += 1;
       setIsInspecting(false);
     }
-  }, [selectedDevice?.id, inspectDevice]);
+  }, [deviceKey, inspectDevice]);
 
   const sortedPartitions = useMemo(() => {
     if (!tableInfo) {
@@ -694,18 +718,27 @@ export function PartitionPanel({
   }, [devices, selectedDevice]);
 
   useEffect(() => {
+    // A running clone keeps its target, even if that disk is unplugged.
+    if (isCloning) {
+      return;
+    }
     if (
-      cloneTargetId &&
-      eligibleCloneTargets.some((dev) => dev.id === cloneTargetId)
+      cloneTargetKey &&
+      eligibleCloneTargets.some(
+        (dev) => deviceIdentityKey(dev) === cloneTargetKey,
+      )
     ) {
       return;
     }
-    setCloneTargetId(eligibleCloneTargets[0]?.id ?? "");
+    const [first] = eligibleCloneTargets;
+    setCloneTargetKey(first ? deviceIdentityKey(first) : "");
     setConfirmClone(false);
-  }, [eligibleCloneTargets, cloneTargetId]);
+  }, [eligibleCloneTargets, cloneTargetKey, isCloning]);
 
   const cloneTargetDevice =
-    eligibleCloneTargets.find((dev) => dev.id === cloneTargetId) ?? null;
+    eligibleCloneTargets.find(
+      (dev) => deviceIdentityKey(dev) === cloneTargetKey,
+    ) ?? null;
 
   const runPartitionCommand = useCallback(
     async (
@@ -733,7 +766,11 @@ export function PartitionPanel({
         options?.resetConfirm?.();
         if (options?.refreshAfter !== false && selectedDevice) {
           onOperationComplete?.();
-          await inspectDevice(selectedDevice);
+          if (
+            selectedDeviceKeyRef.current === deviceIdentityKey(selectedDevice)
+          ) {
+            await inspectDevice(selectedDevice);
+          }
         }
       } catch (err) {
         if (!mountedRef.current || opRunIdRef.current !== runId) {
@@ -818,6 +855,15 @@ export function PartitionPanel({
     resizeTargetBytes <= resizeBounds.maxBytes &&
     resizeDeltaBytes !== 0;
 
+  const resizeDisabledReason =
+    canApplyResize || anyRunning || isInspecting
+      ? null
+      : !selectedPartition
+        ? "Select a partition to resize."
+        : resizeDeltaBytes === 0
+          ? "Enter a new size or move the slider to resize this partition."
+          : "Choose a size between the minimum and maximum shown above.";
+
   // Create partition calculations
   const parsedCreateSizeBytes = useMemo(() => {
     const val = Number(createSizeInput);
@@ -840,6 +886,17 @@ export function PartitionPanel({
     !createExceedsUnallocated &&
     !anyRunning &&
     !isInspecting;
+
+  const createDisabledReason =
+    canCreatePartition || anyRunning || isInspecting
+      ? null
+      : tableInfo?.scheme === "raw"
+        ? "Initialize this disk with a partition table first."
+        : availableUnallocated < MIN_PARTITION_BYTES
+          ? "This disk has no unallocated space for a new partition."
+          : createExceedsUnallocated
+            ? "Enter a size that fits in the available space."
+            : "Enter a size for the new partition.";
 
   // Delete & Merge guards (Armed + Confirm + non-system)
   const deleteDisabledReason = anyRunning
@@ -931,12 +988,31 @@ export function PartitionPanel({
   const selectedConvertMeta =
     CONVERT_ACTIONS.find((a) => a.id === convertAction) ?? CONVERT_ACTIONS[0];
   const normalizedConvertDrive = normalizeDriveLetter(convertDriveLetter);
+  const convertEraseDisabledReason =
+    anyRunning || !selectedConvertMeta.erasesDisk
+      ? null
+      : getArmedDestructiveReason(
+          selectedDevice,
+          isTargetArmed,
+          confirmConvert,
+          "erase and initialize the disk",
+          "Confirm that you understand all partitions and data on this disk will be lost.",
+        );
   const canConvert =
     Boolean(selectedDevice) &&
+    convertEraseDisabledReason === null &&
     confirmConvert &&
     (!selectedConvertMeta.needsDriveLetter || normalizedConvertDrive !== null) &&
     !anyRunning &&
     !isInspecting;
+
+  const convertDisabledReason =
+    canConvert || anyRunning || isInspecting
+      ? null
+      : (convertEraseDisabledReason ??
+        (selectedConvertMeta.needsDriveLetter && normalizedConvertDrive === null
+          ? "Enter the drive letter of the volume to convert."
+          : "Tick the confirmation above to continue."));
 
   // BitLocker guard
   const normalizedBitlockerDrive = normalizeDriveLetter(bitlockerDriveLetter);
@@ -954,6 +1030,8 @@ export function PartitionPanel({
     }
 
     const runId = ++opRunIdRef.current;
+    const jobId = crypto.randomUUID();
+    cloneJobIdRef.current = jobId;
     isRunningRef.current = true;
     setIsCloning(true);
     setIsCancellingClone(false);
@@ -980,8 +1058,9 @@ export function PartitionPanel({
       const report = await invoke<CloneOperationReport>(
         "clone_disk_or_partition",
         {
-          sourceDevice: selectedDevice,
-          targetDevice: cloneTargetDevice,
+          jobId,
+          source: selectedDevice,
+          target: cloneTargetDevice,
           onEvent: channel,
         },
       );
@@ -991,7 +1070,9 @@ export function PartitionPanel({
       setCloneReport(report);
       setConfirmClone(false);
       onOperationComplete?.();
-      await inspectDevice(selectedDevice);
+      if (selectedDeviceKeyRef.current === deviceIdentityKey(selectedDevice)) {
+        await inspectDevice(selectedDevice);
+      }
     } catch (err) {
       if (!mountedRef.current || opRunIdRef.current !== runId) {
         return;
@@ -1000,6 +1081,8 @@ export function PartitionPanel({
     } finally {
       if (opRunIdRef.current === runId) {
         isRunningRef.current = false;
+        cloneJobIdRef.current = null;
+        setOpError(clearCancelNotice);
         if (mountedRef.current) {
           setIsCloning(false);
           setIsCancellingClone(false);
@@ -1012,25 +1095,158 @@ export function PartitionPanel({
     if (!isCloning || isCancellingClone) {
       return;
     }
+    const jobId = cloneJobIdRef.current;
+    if (!jobId) {
+      return;
+    }
     setIsCancellingClone(true);
+    setOpError(clearCancelNotice);
+    let accepted = false;
     try {
-      await invoke<boolean>("cancel_image_operation");
-    } catch (err) {
-      if (mountedRef.current) {
-        setIsCancellingClone(false);
-        setOpError(formatErrorMessage(err, "Failed to cancel disk clone."));
-      }
+      accepted = await invoke<boolean>("cancel_job", { jobId });
+    } catch {
+      accepted = false;
+    }
+    // Only report a refusal while this run is still the one on screen.
+    if (!accepted && mountedRef.current && cloneJobIdRef.current === jobId) {
+      setIsCancellingClone(false);
+      setOpError(CANCEL_NOT_ACCEPTED_MESSAGE);
     }
   };
 
   const clonePercent = clampNumber(cloneProgress?.percent ?? 0, 0, 100);
+
+  const operationBanners = (
+    <>
+      {opError && (
+        <div className="banner banner-error" role="alert">
+          <div className="banner-body">
+            <strong>Operation failed</strong>
+            <p>{opError}</p>
+          </div>
+        </div>
+      )}
+
+      {opResult && (
+        <div
+          className={`banner ${
+            opResult.success ? "banner-success" : "banner-error"
+          } verdict-banner`}
+          role={opResult.success ? "status" : "alert"}
+        >
+          <div className="banner-body">
+            <strong>
+              {opResult.success ? "Operation Complete" : "Operation Failed"}
+            </strong>
+            <p>{opResult.summary}</p>
+            {opResult.details && (
+              <p className="mono">{opResult.details}</p>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  const cloneTelemetry = (
+    <>
+      {cloneProgress && (
+        <div className="verify-telemetry">
+          <div className="progress-block">
+            <div className="progress-header">
+              <span className="progress-label">
+                <span
+                  className={`badge ${
+                    CLONE_PHASE_BADGE_CLASSES[cloneProgress.phase]
+                  }`}
+                >
+                  {CLONE_PHASE_LABELS[cloneProgress.phase]}
+                </span>
+              </span>
+              <ProgressPercent value={clonePercent} running={isCloning} />
+            </div>
+            <div className="progress-track">
+              <div
+                className={`progress-fill ${
+                  cloneProgress.phase === "cancelled"
+                    ? "progress-fill-cancelled"
+                    : "progress-fill-active"
+                }`}
+                style={{ width: `${clonePercent}%` }}
+              />
+            </div>
+          </div>
+
+          <dl className="telemetry-grid">
+            <div className="summary-item">
+              <dt>Transferred</dt>
+              <dd className="tabular-nums">
+                {formatBytes(cloneProgress.processedBytes)} /{" "}
+                {formatBytes(cloneProgress.totalBytes)}
+              </dd>
+            </div>
+            <div className="summary-item">
+              <dt>Throughput</dt>
+              <dd className="tabular-nums">
+                {cloneProgress.throughputMbPerSec.toFixed(1)} MB/s
+              </dd>
+            </div>
+          </dl>
+        </div>
+      )}
+
+      {cloneReport && (
+        <div
+          className={`banner ${
+            cloneReport.cancelled || cloneReport.success === false
+              ? "banner-caution"
+              : "banner-success"
+          } verdict-banner`}
+          role="status"
+        >
+          <div className="banner-body">
+            <strong>
+              {cloneReport.cancelled
+                ? "Disk Clone Cancelled"
+                : "Disk Clone Complete"}
+            </strong>
+            <p>{cloneReport.summary}</p>
+            <div className="verdict-metrics">
+              {cloneReport.bytesTransferred !== undefined && (
+                <span>
+                  Transferred:{" "}
+                  <b>{formatBytes(cloneReport.bytesTransferred)}</b>
+                </span>
+              )}
+              {cloneReport.elapsedMs !== undefined && (
+                <span>
+                  Elapsed:{" "}
+                  <b>{formatDuration(cloneReport.elapsedMs)}</b>
+                </span>
+              )}
+            </div>
+            {cloneReport.details && (
+              <p className="mono">{cloneReport.details}</p>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  const hasJobState =
+    anyRunning ||
+    opError !== null ||
+    opResult !== null ||
+    cloneProgress !== null ||
+    cloneReport !== null;
 
   return (
     <div className="partition-stack">
       <section className="panel" aria-label="Partition Table Inspector">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h3>Partition Master — Disk Map & Inspector</h3>
+            <h3>Disk map</h3>
             {tableInfo && (
               <span className="badge badge-readonly">
                 {tableInfo.scheme.toUpperCase()}
@@ -1464,11 +1680,36 @@ export function PartitionPanel({
         )}
       </section>
 
+      {!selectedDevice && hasJobState && (
+        <section className="panel" aria-label="Partition job status">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <h3>Current task</h3>
+              {isBusy && busyLabel && (
+                <span className="badge badge-armed">Running: {busyLabel}</span>
+              )}
+            </div>
+            {isCloning && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={isCancellingClone}
+                onClick={() => void handleCancelClone()}
+              >
+                {isCancellingClone ? "Cancelling..." : "Cancel Clone"}
+              </button>
+            )}
+          </div>
+          {operationBanners}
+          {cloneTelemetry}
+        </section>
+      )}
+
       {selectedDevice && (
         <section className="panel" aria-label="Partition Master Operations">
           <div className="panel-header">
             <div className="panel-title-group">
-              <h3>Partition Operations</h3>
+              <h3>Change partitions</h3>
               {selectedPartition && (
                 <span className="badge badge-removable">
                   Selected: {formatPartitionOption(selectedPartition)}
@@ -1501,33 +1742,7 @@ export function PartitionPanel({
             ))}
           </div>
 
-          {opError && (
-            <div className="banner banner-error" role="alert">
-              <div className="banner-body">
-                <strong>Operation failed</strong>
-                <p>{opError}</p>
-              </div>
-            </div>
-          )}
-
-          {opResult && (
-            <div
-              className={`banner ${
-                opResult.success ? "banner-success" : "banner-error"
-              } verdict-banner`}
-              role={opResult.success ? "status" : "alert"}
-            >
-              <div className="banner-body">
-                <strong>
-                  {opResult.success ? "Operation Complete" : "Operation Failed"}
-                </strong>
-                <p>{opResult.summary}</p>
-                {opResult.details && (
-                  <p className="mono">{opResult.details}</p>
-                )}
-              </div>
-            </div>
-          )}
+          {operationBanners}
 
           {activeTab === "resize" && (
             <div className="partition-workspace" role="tabpanel">
@@ -1542,27 +1757,6 @@ export function PartitionPanel({
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={!canApplyResize}
-                    onClick={() => {
-                      if (!selectedPartition) {
-                        return;
-                      }
-                      void runPartitionCommand(
-                        `Resize Partition #${selectedPartition.index}`,
-                        "resize_partition",
-                        {
-                          device: selectedDevice,
-                          partitionIndex: selectedPartition.index,
-                          newSizeBytes: resizeTargetBytes,
-                        },
-                      );
-                    }}
-                  >
-                    {isBusy ? "Resizing..." : "Apply Resize"}
-                  </button>
                 </div>
 
                 {!selectedPartition || !tableInfo ? (
@@ -1677,7 +1871,7 @@ export function PartitionPanel({
                         <span className="quick-fill-label">Quick presets:</span>
                         <button
                           type="button"
-                          className="preset-btn"
+                          className="btn-secondary btn-small"
                           disabled={anyRunning}
                           onClick={() =>
                             handleResizeSliderChange(
@@ -1690,7 +1884,7 @@ export function PartitionPanel({
                         {tableInfo.unallocatedBytes > 0 && (
                           <button
                             type="button"
-                            className="preset-btn"
+                            className="btn-secondary btn-small"
                             disabled={anyRunning}
                             onClick={() =>
                               handleResizeSliderChange(resizeBounds.maxBytes)
@@ -1717,6 +1911,34 @@ export function PartitionPanel({
                     )}
                   </>
                 )}
+                <div className="action-bar">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!canApplyResize}
+                    onClick={() => {
+                      if (!selectedPartition) {
+                        return;
+                      }
+                      void runPartitionCommand(
+                        `Resize Partition #${selectedPartition.index}`,
+                        "resize_partition",
+                        {
+                          device: selectedDevice,
+                          partitionIndex: selectedPartition.index,
+                          newSizeBytes: resizeTargetBytes,
+                        },
+                      );
+                    }}
+                  >
+                    {isBusy ? "Resizing..." : "Apply Resize"}
+                  </button>
+                  {resizeDisabledReason && (
+                    <p className="muted verify-hint" role="status">
+                      {resizeDisabledReason}
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1731,31 +1953,6 @@ export function PartitionPanel({
                       Available: {formatBytes(availableUnallocated)}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={!canCreatePartition}
-                    onClick={() =>
-                      void runPartitionCommand(
-                        "Create Partition",
-                        "create_partition",
-                        {
-                          device: selectedDevice,
-                          request: {
-                            sizeBytes: parsedCreateSizeBytes,
-                            filesystem: createFilesystem,
-                            label: createLabel.trim(),
-                            driveLetter:
-                              normalizeDriveLetter(createDriveLetter) ?? null,
-                          },
-                        },
-                      )
-                    }
-                  >
-                    {isBusy && busyLabel === "Create Partition"
-                      ? "Creating..."
-                      : "Create Partition"}
-                  </button>
                 </div>
 
                 {tableInfo?.scheme === "raw" ? (
@@ -1897,38 +2094,44 @@ export function PartitionPanel({
                     </div>
                   </div>
                 )}
+                <div className="action-bar">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!canCreatePartition}
+                    onClick={() =>
+                      void runPartitionCommand(
+                        "Create Partition",
+                        "create_partition",
+                        {
+                          device: selectedDevice,
+                          request: {
+                            sizeBytes: parsedCreateSizeBytes,
+                            filesystem: createFilesystem,
+                            label: createLabel.trim(),
+                            driveLetter:
+                              normalizeDriveLetter(createDriveLetter) ?? null,
+                          },
+                        },
+                      )
+                    }
+                  >
+                    {isBusy && busyLabel === "Create Partition"
+                      ? "Creating..."
+                      : "Create Partition"}
+                  </button>
+                  {createDisabledReason && (
+                    <p className="muted verify-hint" role="status">
+                      {createDisabledReason}
+                    </p>
+                  )}
+                </div>
               </div>
 
               <div className="partition-two-col">
                 <div className="partition-subcard">
                   <div className="panel-header">
                     <h4>Delete Selected Partition</h4>
-                    <button
-                      type="button"
-                      className="btn-danger"
-                      disabled={!canDeletePartition}
-                      onClick={() => {
-                        if (!selectedPartition) {
-                          return;
-                        }
-                        void runPartitionCommand(
-                          `Delete Partition #${selectedPartition.index}`,
-                          "delete_partition",
-                          {
-                            device: selectedDevice,
-                            partitionIndex: selectedPartition.index,
-                          },
-                          { resetConfirm: () => setConfirmDelete(false) },
-                        );
-                      }}
-                    >
-                      {isBusy &&
-                      selectedPartition &&
-                      busyLabel ===
-                        `Delete Partition #${selectedPartition.index}`
-                        ? "Deleting..."
-                        : "Delete Partition"}
-                    </button>
                   </div>
 
                   {selectedPartition && (
@@ -1971,43 +2174,44 @@ export function PartitionPanel({
                     </span>
                   </label>
 
-                  {deleteDisabledReason && (
-                    <p className="muted verify-hint" role="status">
-                      {deleteDisabledReason}
-                    </p>
-                  )}
+                  <div className="action-bar">
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      disabled={!canDeletePartition}
+                      onClick={() => {
+                        if (!selectedPartition) {
+                          return;
+                        }
+                        void runPartitionCommand(
+                          `Delete Partition #${selectedPartition.index}`,
+                          "delete_partition",
+                          {
+                            device: selectedDevice,
+                            partitionIndex: selectedPartition.index,
+                          },
+                          { resetConfirm: () => setConfirmDelete(false) },
+                        );
+                      }}
+                    >
+                      {isBusy &&
+                      selectedPartition &&
+                      busyLabel ===
+                        `Delete Partition #${selectedPartition.index}`
+                        ? "Deleting..."
+                        : "Delete Partition"}
+                    </button>
+                    {deleteDisabledReason && (
+                      <p className="muted verify-hint" role="status">
+                        {deleteDisabledReason}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div className="partition-subcard">
                   <div className="panel-header">
                     <h4>Merge Adjacent Partitions</h4>
-                    <button
-                      type="button"
-                      className="btn-danger"
-                      disabled={!canMergePartitions}
-                      onClick={() => {
-                        if (
-                          mergePrimaryIndex === null ||
-                          mergeSecondaryIndex === null
-                        ) {
-                          return;
-                        }
-                        void runPartitionCommand(
-                          `Merge Partitions #${mergePrimaryIndex} & #${mergeSecondaryIndex}`,
-                          "merge_partitions",
-                          {
-                            device: selectedDevice,
-                            primaryIndex: mergePrimaryIndex,
-                            secondaryIndex: mergeSecondaryIndex,
-                          },
-                          { resetConfirm: () => setConfirmMerge(false) },
-                        );
-                      }}
-                    >
-                      {isBusy && busyLabel?.startsWith("Merge Partitions")
-                        ? "Merging..."
-                        : "Merge Partitions"}
-                    </button>
                   </div>
 
                   <div className="format-controls-grid">
@@ -2097,11 +2301,40 @@ export function PartitionPanel({
                     </span>
                   </label>
 
-                  {mergeDisabledReason && (
-                    <p className="muted verify-hint" role="status">
-                      {mergeDisabledReason}
-                    </p>
-                  )}
+                  <div className="action-bar">
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      disabled={!canMergePartitions}
+                      onClick={() => {
+                        if (
+                          mergePrimaryIndex === null ||
+                          mergeSecondaryIndex === null
+                        ) {
+                          return;
+                        }
+                        void runPartitionCommand(
+                          `Merge Partitions #${mergePrimaryIndex} & #${mergeSecondaryIndex}`,
+                          "merge_partitions",
+                          {
+                            device: selectedDevice,
+                            primaryIndex: mergePrimaryIndex,
+                            secondaryIndex: mergeSecondaryIndex,
+                          },
+                          { resetConfirm: () => setConfirmMerge(false) },
+                        );
+                      }}
+                    >
+                      {isBusy && busyLabel?.startsWith("Merge Partitions")
+                        ? "Merging..."
+                        : "Merge Partitions"}
+                    </button>
+                    {mergeDisabledReason && (
+                      <p className="muted verify-hint" role="status">
+                        {mergeDisabledReason}
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -2118,31 +2351,6 @@ export function PartitionPanel({
                       · {quickScheme.toUpperCase()}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-danger"
-                    disabled={!canQuickPartition}
-                    onClick={() =>
-                      void runPartitionCommand(
-                        "Quick Partition Disk",
-                        "quick_partition_disk",
-                        {
-                          device: selectedDevice,
-                          request: {
-                            scheme: quickScheme,
-                            count: quickCount,
-                            filesystem: quickFilesystem,
-                            labelPrefix: quickLabelPrefix.trim() || "Volume",
-                          },
-                        },
-                        { resetConfirm: () => setConfirmQuickPartition(false) },
-                      )
-                    }
-                  >
-                    {isBusy && busyLabel === "Quick Partition Disk"
-                      ? "Partitioning..."
-                      : `Quick Partition (${quickCount})`}
-                  </button>
                 </div>
 
                 <div className="format-controls-grid">
@@ -2260,44 +2468,48 @@ export function PartitionPanel({
                   </span>
                 </label>
 
-                {quickPartitionDisabledReason && (
-                  <p className="muted verify-hint" role="status">
-                    {quickPartitionDisabledReason}
-                  </p>
-                )}
+                <div className="action-bar">
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={!canQuickPartition}
+                    onClick={() =>
+                      void runPartitionCommand(
+                        "Quick Partition Disk",
+                        "quick_partition_disk",
+                        {
+                          device: selectedDevice,
+                          request: {
+                            scheme: quickScheme,
+                            count: quickCount,
+                            filesystem: quickFilesystem,
+                            labelPrefix: quickLabelPrefix.trim() || "Volume",
+                          },
+                        },
+                        { resetConfirm: () => setConfirmQuickPartition(false) },
+                      )
+                    }
+                  >
+                    {isBusy && busyLabel === "Quick Partition Disk"
+                      ? "Partitioning..."
+                      : `Quick Partition (${quickCount})`}
+                  </button>
+                  {quickPartitionDisabledReason && (
+                    <p className="muted verify-hint" role="status">
+                      {quickPartitionDisabledReason}
+                    </p>
+                  )}
+                </div>
               </div>
 
               <div className="partition-subcard">
                 <div className="panel-header">
                   <div className="panel-title-group">
-                    <h4>Convert Disk / Partition</h4>
+                    <h4>Erase Disk or Convert Partition</h4>
                     <span className="badge badge-neutral">
                       {selectedConvertMeta.title}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={!canConvert}
-                    onClick={() =>
-                      void runPartitionCommand(
-                        selectedConvertMeta.title,
-                        "convert_partition_or_disk",
-                        {
-                          device: selectedDevice,
-                          action: convertAction,
-                          driveLetter: selectedConvertMeta.needsDriveLetter
-                            ? normalizedConvertDrive
-                            : null,
-                        },
-                        { resetConfirm: () => setConfirmConvert(false) },
-                      )
-                    }
-                  >
-                    {isBusy && busyLabel === selectedConvertMeta.title
-                      ? "Converting..."
-                      : `Run ${selectedConvertMeta.title}`}
-                  </button>
                 </div>
 
                 <div className="mode-selector">
@@ -2346,18 +2558,69 @@ export function PartitionPanel({
                   </div>
                 )}
 
-                <label className="checkbox-row">
+                <label
+                  className={`checkbox-row ${
+                    selectedConvertMeta.erasesDisk ? "checkbox-destructive" : ""
+                  }`}
+                >
                   <input
                     type="checkbox"
                     checked={confirmConvert}
                     disabled={anyRunning}
                     onChange={(e) => setConfirmConvert(e.target.checked)}
                   />
-                  <span>
-                    Confirm running <strong>{selectedConvertMeta.title}</strong>{" "}
-                    on <strong>{selectedDevice.name}</strong>.
-                  </span>
+                  {selectedConvertMeta.erasesDisk ? (
+                    <span>
+                      I understand all partitions and data on{" "}
+                      <strong>{selectedDevice.name}</strong> will be lost.
+                    </span>
+                  ) : (
+                    <span>
+                      Confirm running{" "}
+                      <strong>{selectedConvertMeta.title}</strong> on{" "}
+                      <strong>{selectedDevice.name}</strong>.
+                    </span>
+                  )}
                 </label>
+
+                <div className="action-bar">
+                  <button
+                    type="button"
+                    className={
+                      selectedConvertMeta.erasesDisk
+                        ? "btn-danger"
+                        : "btn-primary"
+                    }
+                    disabled={!canConvert}
+                    onClick={() =>
+                      void runPartitionCommand(
+                        selectedConvertMeta.title,
+                        "convert_partition_or_disk",
+                        {
+                          device: selectedDevice,
+                          action: convertAction,
+                          driveLetter: selectedConvertMeta.needsDriveLetter
+                            ? normalizedConvertDrive
+                            : null,
+                        },
+                        { resetConfirm: () => setConfirmConvert(false) },
+                      )
+                    }
+                  >
+                    {isBusy && busyLabel === selectedConvertMeta.title
+                      ? selectedConvertMeta.erasesDisk
+                        ? "Erasing..."
+                        : "Converting..."
+                      : selectedConvertMeta.erasesDisk
+                        ? selectedConvertMeta.title
+                        : `Run ${selectedConvertMeta.title}`}
+                  </button>
+                  {convertDisabledReason && (
+                    <p className="muted verify-hint" role="status">
+                      {convertDisabledReason}
+                    </p>
+                  )}
+                </div>
               </div>
 
               <div className="partition-subcard">
@@ -2368,27 +2631,6 @@ export function PartitionPanel({
                       {initScheme.toUpperCase()}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-danger"
-                    disabled={!canInitialize}
-                    onClick={() =>
-                      void runPartitionCommand(
-                        `Initialize as ${initScheme.toUpperCase()}`,
-                        "initialize_partition_table",
-                        {
-                          device: selectedDevice,
-                          scheme: initScheme,
-                        },
-                        { resetConfirm: () => setConfirmInit(false) },
-                      )
-                    }
-                  >
-                    {isBusy &&
-                    busyLabel === `Initialize as ${initScheme.toUpperCase()}`
-                      ? "Initializing..."
-                      : `Initialize as ${initScheme.toUpperCase()}`}
-                  </button>
                 </div>
 
                 <fieldset
@@ -2461,11 +2703,34 @@ export function PartitionPanel({
                   </span>
                 </label>
 
-                {initDisabledReason && (
-                  <p className="muted verify-hint" role="status">
-                    {initDisabledReason}
-                  </p>
-                )}
+                <div className="action-bar">
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={!canInitialize}
+                    onClick={() =>
+                      void runPartitionCommand(
+                        `Initialize as ${initScheme.toUpperCase()}`,
+                        "initialize_partition_table",
+                        {
+                          device: selectedDevice,
+                          scheme: initScheme,
+                        },
+                        { resetConfirm: () => setConfirmInit(false) },
+                      )
+                    }
+                  >
+                    {isBusy &&
+                    busyLabel === `Initialize as ${initScheme.toUpperCase()}`
+                      ? "Initializing..."
+                      : `Initialize as ${initScheme.toUpperCase()}`}
+                  </button>
+                  {initDisabledReason && (
+                    <p className="muted verify-hint" role="status">
+                      {initDisabledReason}
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -2476,34 +2741,6 @@ export function PartitionPanel({
                 <div className="partition-subcard">
                   <div className="panel-header">
                     <h4>Partition Properties &amp; Visibility</h4>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={!selectedPartition || anyRunning}
-                      onClick={() => {
-                        if (!selectedPartition) {
-                          return;
-                        }
-                        void runPartitionCommand(
-                          `Update Partition #${selectedPartition.index}`,
-                          "update_partition_metadata",
-                          {
-                            device: selectedDevice,
-                            request: {
-                              partitionIndex: selectedPartition.index,
-                              driveLetter:
-                                normalizeDriveLetter(metaDriveLetter) ?? null,
-                              label: metaLabel.trim() || null,
-                              hidden: metaHidden,
-                            },
-                          },
-                        );
-                      }}
-                    >
-                      {isBusy && busyLabel?.startsWith("Update Partition")
-                        ? "Saving..."
-                        : "Apply Properties"}
-                    </button>
                   </div>
 
                   {!selectedPartition ? (
@@ -2567,41 +2804,41 @@ export function PartitionPanel({
                       </label>
                     </>
                   )}
-                </div>
-
-                <div className="partition-subcard">
-                  <div className="panel-header">
-                    <h4>Check / Repair File System</h4>
+                  <div className="action-bar">
                     <button
                       type="button"
-                      className="btn-secondary"
+                      className="btn-primary"
                       disabled={!selectedPartition || anyRunning}
                       onClick={() => {
                         if (!selectedPartition) {
                           return;
                         }
                         void runPartitionCommand(
-                          checkRepair
-                            ? `Repair FS #${selectedPartition.index}`
-                            : `Check FS #${selectedPartition.index}`,
-                          "check_partition_filesystem",
+                          `Update Partition #${selectedPartition.index}`,
+                          "update_partition_metadata",
                           {
                             device: selectedDevice,
-                            partitionIndex: selectedPartition.index,
-                            repair: checkRepair,
+                            request: {
+                              partitionIndex: selectedPartition.index,
+                              driveLetter:
+                                normalizeDriveLetter(metaDriveLetter) ?? null,
+                              label: metaLabel.trim() || null,
+                              hidden: metaHidden,
+                            },
                           },
-                          { refreshAfter: checkRepair },
                         );
                       }}
                     >
-                      {isBusy &&
-                      (busyLabel?.startsWith("Check FS") ||
-                        busyLabel?.startsWith("Repair FS"))
-                        ? "Running..."
-                        : checkRepair
-                          ? "Check & Repair FS"
-                          : "Check File System"}
+                      {isBusy && busyLabel?.startsWith("Update Partition")
+                        ? "Saving..."
+                        : "Apply Properties"}
                     </button>
+                  </div>
+                </div>
+
+                <div className="partition-subcard">
+                  <div className="panel-header">
+                    <h4>Check / Repair File System</h4>
                   </div>
 
                   {!selectedPartition ? (
@@ -2633,6 +2870,38 @@ export function PartitionPanel({
                       </label>
                     </>
                   )}
+                  <div className="action-bar">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!selectedPartition || anyRunning}
+                      onClick={() => {
+                        if (!selectedPartition) {
+                          return;
+                        }
+                        void runPartitionCommand(
+                          checkRepair
+                            ? `Repair FS #${selectedPartition.index}`
+                            : `Check FS #${selectedPartition.index}`,
+                          "check_partition_filesystem",
+                          {
+                            device: selectedDevice,
+                            partitionIndex: selectedPartition.index,
+                            repair: checkRepair,
+                          },
+                          { refreshAfter: checkRepair },
+                        );
+                      }}
+                    >
+                      {isBusy &&
+                      (busyLabel?.startsWith("Check FS") ||
+                        busyLabel?.startsWith("Repair FS"))
+                        ? "Running..."
+                        : checkRepair
+                          ? "Check & Repair FS"
+                          : "Check File System"}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -2653,57 +2922,6 @@ export function PartitionPanel({
                         {selectedPartition.bitlockerStatus}
                       </span>
                     )}
-                  </div>
-                  <div className="verify-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={!normalizedBitlockerDrive || anyRunning}
-                      onClick={() => {
-                        if (!normalizedBitlockerDrive) {
-                          return;
-                        }
-                        void runPartitionCommand(
-                          `BitLocker Status (${normalizedBitlockerDrive})`,
-                          "manage_bitlocker",
-                          {
-                            driveLetter: normalizedBitlockerDrive,
-                            action: "status" satisfies BitlockerAction,
-                          },
-                          { refreshAfter: false },
-                        );
-                      }}
-                    >
-                      Check Status
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-danger"
-                      disabled={
-                        !normalizedBitlockerDrive ||
-                        !confirmDisableBitlocker ||
-                        anyRunning
-                      }
-                      onClick={() => {
-                        if (!normalizedBitlockerDrive) {
-                          return;
-                        }
-                        void runPartitionCommand(
-                          `Turn Off BitLocker (${normalizedBitlockerDrive})`,
-                          "manage_bitlocker",
-                          {
-                            driveLetter: normalizedBitlockerDrive,
-                            action: "disable" satisfies BitlockerAction,
-                          },
-                          {
-                            resetConfirm: () =>
-                              setConfirmDisableBitlocker(false),
-                          },
-                        );
-                      }}
-                    >
-                      Turn Off BitLocker
-                    </button>
                   </div>
                 </div>
 
@@ -2742,6 +2960,65 @@ export function PartitionPanel({
                     <strong>{normalizedBitlockerDrive ?? "—"}</strong>.
                   </span>
                 </label>
+                <div className="action-bar">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!normalizedBitlockerDrive || anyRunning}
+                    onClick={() => {
+                      if (!normalizedBitlockerDrive) {
+                        return;
+                      }
+                      void runPartitionCommand(
+                        `BitLocker Status (${normalizedBitlockerDrive})`,
+                        "manage_bitlocker",
+                        {
+                          driveLetter: normalizedBitlockerDrive,
+                          action: "status" satisfies BitlockerAction,
+                        },
+                        { refreshAfter: false },
+                      );
+                    }}
+                  >
+                    Check Status
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={
+                      !normalizedBitlockerDrive ||
+                      !confirmDisableBitlocker ||
+                      anyRunning
+                    }
+                    onClick={() => {
+                      if (!normalizedBitlockerDrive) {
+                        return;
+                      }
+                      void runPartitionCommand(
+                        `Turn Off BitLocker (${normalizedBitlockerDrive})`,
+                        "manage_bitlocker",
+                        {
+                          driveLetter: normalizedBitlockerDrive,
+                          action: "disable" satisfies BitlockerAction,
+                        },
+                        {
+                          resetConfirm: () =>
+                            setConfirmDisableBitlocker(false),
+                        },
+                      );
+                    }}
+                  >
+                    Turn Off BitLocker
+                  </button>
+                  {!anyRunning &&
+                    (!normalizedBitlockerDrive || !confirmDisableBitlocker) && (
+                      <p className="muted verify-hint" role="status">
+                        {normalizedBitlockerDrive
+                          ? "Tick the confirmation above to turn off BitLocker."
+                          : "Enter the volume's drive letter first."}
+                      </p>
+                    )}
+                </div>
               </div>
             </div>
           )}
@@ -2756,32 +3033,6 @@ export function PartitionPanel({
                       <span className="badge badge-info-pill">
                         OS Migration Source
                       </span>
-                    )}
-                  </div>
-                  <div className="verify-actions">
-                    {isCloning ? (
-                      <button
-                        type="button"
-                        className="btn-danger"
-                        disabled={isCancellingClone}
-                        onClick={() => void handleCancelClone()}
-                      >
-                        {isCancellingClone ? "Cancelling..." : "Cancel Clone"}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-danger"
-                        disabled={
-                          !cloneTargetDevice ||
-                          cloneTargetDevice.isSystemDisk ||
-                          !confirmClone ||
-                          anyRunning
-                        }
-                        onClick={() => void handleStartClone()}
-                      >
-                        Start Clone / Migrate
-                      </button>
                     )}
                   </div>
                 </div>
@@ -2821,15 +3072,20 @@ export function PartitionPanel({
                       <select
                         id="clone-target-select"
                         className="select-input"
-                        value={cloneTargetId}
+                        value={cloneTargetKey}
                         disabled={anyRunning}
                         onChange={(e) => {
-                          setCloneTargetId(e.target.value);
+                          setCloneTargetKey(e.target.value);
                           setConfirmClone(false);
                         }}
                       >
+                        {isCloning && !cloneTargetDevice && (
+                          <option value={cloneTargetKey}>
+                            Target disk disconnected
+                          </option>
+                        )}
                         {eligibleCloneTargets.map((dev) => (
-                          <option key={dev.id} value={dev.id}>
+                          <option key={dev.id} value={deviceIdentityKey(dev)}>
                             {dev.name} — {formatBytes(dev.reportedBytes)} (
                             {dev.busType || "Unknown"} · {dev.id})
                           </option>
@@ -2877,89 +3133,46 @@ export function PartitionPanel({
                   </>
                 )}
 
-                {cloneProgress && (
-                  <div className="verify-telemetry">
-                    <div className="progress-block">
-                      <div className="progress-header">
-                        <span className="progress-label">
-                          <span
-                            className={`badge ${
-                              CLONE_PHASE_BADGE_CLASSES[cloneProgress.phase]
-                            }`}
-                          >
-                            {CLONE_PHASE_LABELS[cloneProgress.phase]}
-                          </span>
-                        </span>
-                        <span className="progress-percent">
-                          {clonePercent.toFixed(1)}%
-                        </span>
-                      </div>
-                      <div className="progress-track">
-                        <div
-                          className={`progress-fill ${
-                            cloneProgress.phase === "cancelled"
-                              ? "progress-fill-cancelled"
-                              : "progress-fill-active"
-                          }`}
-                          style={{ width: `${clonePercent}%` }}
-                        />
-                      </div>
-                    </div>
+                <div className="action-bar">
+                  {isCloning ? (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={isCancellingClone}
+                      onClick={() => void handleCancelClone()}
+                    >
+                      {isCancellingClone ? "Cancelling..." : "Cancel Clone"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      disabled={
+                        !cloneTargetDevice ||
+                        cloneTargetDevice.isSystemDisk ||
+                        !confirmClone ||
+                        anyRunning
+                      }
+                      onClick={() => void handleStartClone()}
+                    >
+                      Start Clone / Migrate
+                    </button>
+                  )}
+                  {!anyRunning &&
+                    (!cloneTargetDevice || cloneTargetDevice.isSystemDisk ? (
+                      <p className="muted verify-hint" role="status">
+                        Choose a target disk to clone onto.
+                      </p>
+                    ) : (
+                      !confirmClone && (
+                        <p className="muted verify-hint" role="status">
+                          Tick the confirmation above to continue.
+                        </p>
+                      )
+                    ))}
+                </div>
 
-                    <dl className="telemetry-grid">
-                      <div className="summary-item">
-                        <dt>Transferred</dt>
-                        <dd className="tabular-nums">
-                          {formatBytes(cloneProgress.processedBytes)} /{" "}
-                          {formatBytes(cloneProgress.totalBytes)}
-                        </dd>
-                      </div>
-                      <div className="summary-item">
-                        <dt>Throughput</dt>
-                        <dd className="tabular-nums">
-                          {cloneProgress.throughputMbPerSec.toFixed(1)} MB/s
-                        </dd>
-                      </div>
-                    </dl>
-                  </div>
-                )}
-
-                {cloneReport && (
-                  <div
-                    className={`banner ${
-                      cloneReport.cancelled || cloneReport.success === false
-                        ? "banner-caution"
-                        : "banner-success"
-                    } verdict-banner`}
-                    role="status"
-                  >
-                    <div className="banner-body">
-                      <strong>
-                        {cloneReport.cancelled
-                          ? "Disk Clone Cancelled"
-                          : "Disk Clone Complete"}
-                      </strong>
-                      <p>{cloneReport.summary}</p>
-                      <div className="verdict-metrics">
-                        {cloneReport.bytesTransferred !== undefined && (
-                          <span>
-                            Transferred:{" "}
-                            <b>{formatBytes(cloneReport.bytesTransferred)}</b>
-                          </span>
-                        )}
-                        {cloneReport.elapsedMs !== undefined && (
-                          <span>
-                            Elapsed:{" "}
-                            <b>{formatDuration(cloneReport.elapsedMs)}</b>
-                          </span>
-                        )}
-                      </div>
-                      {cloneReport.details && (
-                        <p className="mono">{cloneReport.details}</p>
-                      )}
-                    </div>
-                  </div>
-                )}
+                {cloneTelemetry}
               </div>
             </div>
           )}

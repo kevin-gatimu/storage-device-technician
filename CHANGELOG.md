@@ -2,6 +2,49 @@
 
 All notable changes to **Storage Device Technician** are documented in this file.
 
+## [0.1.5] - 2026-12-22
+
+### Added
+- Deleted files on NTFS, FAT32 and exFAT can be found by name, with their original folders. Searching by content remains for formatted or damaged disks, and now also finds HEIC and M4A.
+- Recovering files shows progress, can be cancelled, and lists every file that could not be saved.
+- Time remaining on long tasks, progress on the taskbar button, and a taskbar signal when a task ends.
+- Eject for USB and removable disks.
+- A warning before closing the window while a task is running.
+- A notice when the app is running without administrator access.
+- New application icon.
+
+### Changed
+- Redesigned interface: buttons, choices and information now look different from each other, tools are grouped by purpose, and headings use plain words.
+- The computer no longer goes to sleep while a task is running.
+- The window runs with a restrictive content security policy.
+
+### Fixed
+- Recovered photos, videos, music and documents are no longer cut short at the first end marker or a fixed size.
+- One bad sector no longer ends a recovery scan or a disk image backup. Unreadable parts are filled with zeros and reported.
+- One file that fails to save no longer ends the whole recovery.
+- A recovery scan that stops at its result limit now says so.
+- Checking for WSL can no longer freeze the window at startup.
+
+## [0.1.4]
+
+### Fixed
+- The sector health map fills in live during the write pass.
+
+## [0.1.3]
+
+### Added
+- Tasks on different disks can run at the same time, with one task per disk.
+
+## [0.1.2]
+
+### Fixed
+- Windows builds ask for administrator access, which direct disk access needs.
+
+## [0.1.1]
+
+### Changed
+- Build, signing and continuous integration fixes.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

@@ -3,10 +3,13 @@ pub mod bootable;
 pub mod discovery;
 pub mod format;
 pub mod health;
+pub mod identity;
 pub mod imaging;
 pub mod jobs;
 pub mod partition;
 pub mod recovery;
+pub mod report;
+pub mod system;
 pub mod verify;
 pub mod wipe;
 pub mod wsl;
@@ -21,6 +24,8 @@ pub struct PlatformCapabilities {
     pub arch: &'static str,
     pub raw_io_backend: &'static str,
     pub requires_elevation_for_raw_write: bool,
+    /// Whether this run of the app already has that elevation.
+    pub elevated: bool,
     pub wsl2_available: bool,
     pub supported_filesystems: Vec<String>,
     pub features: Vec<&'static str>,
@@ -38,6 +43,9 @@ pub struct StorageDevice {
     pub removable: bool,
     pub is_system_disk: bool,
     pub mount_points: Vec<String>,
+    /// Hardware identity (serial / unique id). `None` when the OS reports no usable identifier.
+    #[serde(default)]
+    pub stable_id: Option<String>,
 }
 
 /// Safety guard: never permit destructive raw writes on a system/boot disk.
@@ -69,6 +77,7 @@ pub fn platform_capabilities() -> PlatformCapabilities {
         arch: std::env::consts::ARCH,
         raw_io_backend,
         requires_elevation_for_raw_write: true,
+        elevated: system::is_elevated(),
         wsl2_available: cfg!(target_os = "windows") && wsl_caps.available,
         supported_filesystems,
         features: vec![
@@ -126,6 +135,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         };
         let err = assert_destructive_allowed(&sys_disk).unwrap_err();
         assert!(err.contains("Refusing destructive operation"));
@@ -142,6 +152,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: vec!["E:\\".into()],
+            stable_id: None,
         };
         assert!(assert_destructive_allowed(&usb).is_ok());
     }
@@ -153,6 +164,7 @@ mod tests {
             arch: "x86_64",
             raw_io_backend: "Win32",
             requires_elevation_for_raw_write: true,
+            elevated: system::is_elevated(),
             wsl2_available: true,
             supported_filesystems: vec![
                 "fat32".into(),

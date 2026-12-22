@@ -672,6 +672,7 @@ mod tests {
             } else {
                 vec!["E:\\".into()]
             },
+            stable_id: None,
         }
     }
 

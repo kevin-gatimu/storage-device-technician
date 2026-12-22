@@ -54,3 +54,16 @@ export function formatErrorMessage(err: unknown, fallback: string): string {
   }
   return fallback;
 }
+
+// Deliberately coarse: a precise countdown would promise more than is known.
+export function formatTimeLeft(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) {
+    return "less than a minute left";
+  }
+  if (minutes < 60) {
+    return `about ${minutes} min left`;
+  }
+  const hours = Math.floor(minutes / 60);
+  return `about ${hours} h ${minutes % 60} min left`;
+}

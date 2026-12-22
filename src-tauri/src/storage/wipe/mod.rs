@@ -930,6 +930,7 @@ mod tests {
             removable: !is_system,
             is_system_disk: is_system,
             mount_points: mounts,
+            stable_id: None,
         }
     }
 

@@ -935,6 +935,7 @@ mod tests {
             removable: false,
             is_system_disk: true,
             mount_points: vec!["C:\\".into()],
+            stable_id: None,
         };
         let err_sys =
             initialize_device_partition_table(&sys_disk, PartitionScheme::Gpt).unwrap_err();
@@ -949,6 +950,7 @@ mod tests {
             removable: true,
             is_system_disk: false,
             mount_points: vec![],
+            stable_id: None,
         };
         let err_raw = initialize_device_partition_table(&usb, PartitionScheme::Raw).unwrap_err();
         assert!(err_raw.contains("raw"));
